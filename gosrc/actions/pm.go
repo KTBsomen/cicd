@@ -70,7 +70,12 @@ func StartAppProcess(cfg *parser.Config) error {
 		return fmt.Errorf("codebase not found in %s. Codebase might not be ready", codebasePath)
 	}
 
-	runScript := filepath.Join(codebasePath, ".cicd", "run.sh")
+	workDir, wErr := ResolveProjectWorkDir(cfg)
+	if wErr != nil {
+		return wErr
+	}
+
+	runScript, hasRunScript := ResolveProjectCicdFile(cfg, "run.sh")
 	pidPath := filepath.Join(cfg.ServiceDir, ".cicdlog", "app.pid")
 
 	// Read the old PID BEFORE deleting, so StopAppProcess and the
@@ -78,7 +83,7 @@ func StartAppProcess(cfg *parser.Config) error {
 	oldPID := readPIDFile(pidPath)
 
 	// Tier 4: No run.sh = install-only mode
-	if _, err := os.Stat(runScript); os.IsNotExist(err) {
+	if !hasRunScript {
 		logger.Info("✅ No run.sh found. Install-only deployment complete.", cfg)
 		registry.Delete(cfg.ServiceDir)
 		return nil // Not an error
@@ -114,7 +119,7 @@ func StartAppProcess(cfg *parser.Config) error {
 
 	// 2. Prepare the command
 	cmd := exec.Command("bash", scriptToRun)
-	cmd.Dir = codebasePath
+	cmd.Dir = workDir
 
 	// Direct logs to the project's deploy.log
 	logPath := filepath.Join(cfg.ServiceDir, ".cicdlog", "deploy.log")
@@ -140,6 +145,8 @@ func StartAppProcess(cfg *parser.Config) error {
 		"CICD_PID_FILE="+pidPath,
 		"CICD_SERVICE_NAME="+cfg.ServiceName,
 		"CICD_SERVICE_DIR="+cfg.ServiceDir,
+		"CICD_CODEBASE_DIR="+codebasePath,
+		"CICD_WORK_DIR="+workDir,
 		"CICD_BINARY_PATH="+cfg.BinaryFullPath,
 		"CICD_RELEASE_TAG="+cfg.ReleaseTag,
 		"CICD_RELEASE_HASH="+cfg.ReleaseHash,

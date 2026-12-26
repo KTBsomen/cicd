@@ -639,10 +639,15 @@
                                         <div class="flex items-center justify-between gap-2 mb-1">
                                             <p class="text-[9px] font-black text-zinc-600 uppercase"
                                                 x-text="p.deploy_mode === 'release' ? 'Last Commit & Release' : 'Last Commit'"></p>
-                                            <span x-show="p.deploy_mode === 'release'"
-                                                class="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[8px] font-black uppercase tracking-wider">
-                                                Release Binary
-                                            </span>
+                                            <div class="flex items-center gap-1.5">
+                                                <span x-show="p.subdir"
+                                                    class="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[8px] font-mono font-bold"
+                                                    x-text="p.subdir + '/'"></span>
+                                                <span x-show="p.deploy_mode === 'release'"
+                                                    class="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[8px] font-black uppercase tracking-wider">
+                                                    Release Binary
+                                                </span>
+                                            </div>
                                         </div>
                                         <div class="flex items-center gap-2 flex-wrap">
                                             <span x-show="p.last_commit_hash" class="text-[10px] font-mono text-cyan-400 truncate"
@@ -1294,6 +1299,18 @@
                                         </svg>
                                     </button>
                                 </div>
+                                <div class="col-span-2 grid grid-cols-2 gap-4 pt-2 border-t border-white/5">
+                                    <div class="relative">
+                                        <label class="absolute -top-2 left-4 bg-zinc-950 px-2 text-[9px] font-black text-zinc-600 uppercase tracking-widest z-10">Monorepo Subdir (Optional)</label>
+                                        <input x-model="newProject.subdir" type="text" placeholder="e.g. server (blank = full repo)"
+                                            class="w-full bg-transparent border border-zinc-800 rounded-2xl p-3.5 text-xs outline-none focus:ring-2 focus:ring-cyan-500/50 transition-all font-mono">
+                                    </div>
+                                    <div class="relative">
+                                        <label class="absolute -top-2 left-4 bg-zinc-950 px-2 text-[9px] font-black text-zinc-600 uppercase tracking-widest z-10">Shared Paths (Optional)</label>
+                                        <input x-model="newProject.shared_paths" type="text" placeholder="e.g. shared,proto"
+                                            class="w-full bg-transparent border border-zinc-800 rounded-2xl p-3.5 text-xs outline-none focus:ring-2 focus:ring-cyan-500/50 transition-all font-mono">
+                                    </div>
+                                </div>
                                 <div class="col-span-2 space-y-4 pt-2 border-t border-white/5">
                                     <div class="flex items-center justify-between gap-3">
                                         <span class="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Deploy Mode</span>
@@ -1490,6 +1507,18 @@
                                         PAT / Token</label>
                                     <input x-model="editProjectData.git_password" type="password" placeholder="••••••••"
                                         class="w-full bg-transparent border border-zinc-800 rounded-2xl p-4 text-sm outline-none focus:ring-2 focus:ring-cyan-500/50 transition-all font-mono">
+                                </div>
+                                <div class="col-span-2 grid grid-cols-2 gap-4 pt-2 border-t border-white/5">
+                                    <div class="relative">
+                                        <label class="absolute -top-2 left-4 bg-zinc-950 px-2 text-[9px] font-black text-zinc-600 uppercase tracking-widest z-10">Monorepo Subdir (Optional)</label>
+                                        <input x-model="editProjectData.subdir" type="text" placeholder="e.g. server (blank = full repo)"
+                                            class="w-full bg-transparent border border-zinc-800 rounded-2xl p-3.5 text-xs outline-none focus:ring-2 focus:ring-cyan-500/50 transition-all font-mono">
+                                    </div>
+                                    <div class="relative">
+                                        <label class="absolute -top-2 left-4 bg-zinc-950 px-2 text-[9px] font-black text-zinc-600 uppercase tracking-widest z-10">Shared Paths (Optional)</label>
+                                        <input x-model="editProjectData.shared_paths" type="text" placeholder="e.g. shared,proto"
+                                            class="w-full bg-transparent border border-zinc-800 rounded-2xl p-3.5 text-xs outline-none focus:ring-2 focus:ring-cyan-500/50 transition-all font-mono">
+                                    </div>
                                 </div>
                                 <div class="col-span-2 space-y-4 pt-2 border-t border-white/5">
                                     <div class="flex items-center justify-between gap-3">
@@ -1729,7 +1758,9 @@
                     public_ip: '',
                     deploy_mode: 'source',
                     release_asset: '',
-                    binary_path: ''
+                    binary_path: '',
+                    subdir: '',
+                    shared_paths: ''
                 },
                 releaseAssetPicker: {
                     loading: false,
@@ -1762,7 +1793,9 @@
                     mongodb_uri: '',
                     deploy_mode: 'source',
                     release_asset: '',
-                    binary_path: ''
+                    binary_path: '',
+                    subdir: '',
+                    shared_paths: ''
                 },
                 settings: {
                     mongodb_uri: '',
@@ -2072,6 +2105,8 @@
                         this.newProject.deploy_mode = 'source';
                         this.newProject.release_asset = '';
                         this.newProject.binary_path = '';
+                        this.newProject.subdir = '';
+                        this.newProject.shared_paths = '';
                         this.releaseAssetPicker = { loading: false, tag: '', assets: [], error: '' };
                     } catch (e) { }
                 },
@@ -2127,7 +2162,9 @@
                         mongodb_uri: p.mongodb_uri || '',
                         deploy_mode: p.deploy_mode || 'source',
                         release_asset: p.release_asset || '',
-                        binary_path: p.binary_path || ''
+                        binary_path: p.binary_path || '',
+                        subdir: p.subdir || '',
+                        shared_paths: p.shared_paths || ''
                     };
                     this.showEditModal = true;
                 },

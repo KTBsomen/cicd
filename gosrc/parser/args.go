@@ -62,7 +62,9 @@ type Config struct {
 	// Release Binary Support
 	DeployMode     string // "source" (default) or "release"
 	ReleaseAsset   string // optional asset name or pattern (e.g. app-{{os}}-{{arch}})
-	BinaryPath     string // optional destination path relative to codebase/
+	BinaryPath     string // optional destination path relative to work dir
+	Subdir         string // optional monorepo subdirectory (e.g. "server")
+	SharedPaths    string // optional comma-separated shared dirs (e.g. "shared,proto")
 	ReleaseTag     string // active/target GitHub release tag for this deploy
 	ReleaseHash    string // deterministic release artifact hash for this deploy
 	TargetCommit   string // runtime-only target commit hash (e.g. from fleet sync)
@@ -151,7 +153,9 @@ func (c *Config) Parse() {
 		{"--git-password", "Token/Pass for private git access", "ghp_123..."},
 		{"--deploy-mode", "Deploy mode: 'source' or 'release'", "release"},
 		{"--release-asset", "Release binary asset name/pattern", "app-{{os}}-{{arch}}"},
-		{"--binary-path", "Destination path inside codebase/", "target/release/app"},
+		{"--binary-path", "Destination path inside work dir", "target/release/app"},
+		{"--subdir", "Monorepo subdirectory to deploy", "server"},
+		{"--shared-paths", "Comma-separated shared monorepo dirs", "shared,proto"},
 		}, text.FgHiCyan)
 
 		// --- SECTION 3: SYSTEM & PRIVILEGES ---
@@ -211,7 +215,9 @@ func (c *Config) Parse() {
 	flag.IntVar(&c.DeployTimeout, "deploy-timeout", 1800, "Max seconds for install.sh (default 30 min)")
 	flag.StringVar(&c.DeployMode, "deploy-mode", "source", "Deploy mode: 'source' (git) or 'release' (git + GitHub release binary)")
 	flag.StringVar(&c.ReleaseAsset, "release-asset", "", "Optional GitHub release asset name or pattern (e.g. app-{{os}}-{{arch}})")
-	flag.StringVar(&c.BinaryPath, "binary-path", "", "Optional relative binary path inside codebase/ (e.g. target/release/app)")
+	flag.StringVar(&c.BinaryPath, "binary-path", "", "Optional relative binary path inside work dir (e.g. target/release/app)")
+	flag.StringVar(&c.Subdir, "subdir", "", "Optional monorepo subdirectory to deploy (e.g. server)")
+	flag.StringVar(&c.SharedPaths, "shared-paths", "", "Optional comma-separated shared monorepo paths (e.g. shared,proto)")
 
 	flag.Parse()
 

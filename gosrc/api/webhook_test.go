@@ -14,7 +14,10 @@ func TestParseWebhookTrigger(t *testing.T) {
 		body := []byte(`{
 			"ref": "refs/heads/main",
 			"repository": {"html_url": "https://github.com/KTBsomen/cicd"},
-			"head_commit": {"id": "abcdef1234567890", "message": "fix: deploy"}
+			"head_commit": {"id": "abcdef1234567890", "message": "fix: deploy", "modified": ["server/main.go"]},
+			"commits": [
+				{"added": ["flutter/lib/a.dart"], "modified": ["server/main.go"], "removed": ["shared/old.txt"]}
+			]
 		}`)
 		trig, err := parseWebhookTrigger("push", body)
 		if err != nil {
@@ -22,6 +25,9 @@ func TestParseWebhookTrigger(t *testing.T) {
 		}
 		if trig.Kind != "push" || trig.RepoURL != "https://github.com/KTBsomen/cicd" || trig.Hash != "abcdef1234567890" {
 			t.Fatalf("unexpected parsed push trigger: %+v", trig)
+		}
+		if len(trig.ChangedFiles) != 3 {
+			t.Fatalf("expected 3 deduplicated changed files, got %+v", trig.ChangedFiles)
 		}
 	})
 

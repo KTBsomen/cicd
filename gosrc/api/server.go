@@ -233,6 +233,8 @@ func StartUnifiedServer(cfg *parser.Config) {
 			DeployMode    string `json:"deploy_mode"`
 			ReleaseAsset  string `json:"release_asset"`
 			BinaryPath    string `json:"binary_path"`
+			Subdir        string `json:"subdir"`
+			SharedPaths   string `json:"shared_paths"`
 		}
 		var req CreateRequest
 		if err := c.Bind().JSON(&req); err != nil {
@@ -327,6 +329,20 @@ func StartUnifiedServer(cfg *parser.Config) {
 		if req.BinaryPath != "" {
 			projectCfg.BinaryPath = req.BinaryPath
 		}
+		if req.Subdir != "" {
+			normSub, err := actions.NormalizeSubdir(req.Subdir)
+			if err != nil {
+				return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+			}
+			projectCfg.Subdir = normSub
+		}
+		if req.SharedPaths != "" {
+			parsedShared, err := actions.ParseSharedPaths(req.SharedPaths)
+			if err != nil {
+				return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+			}
+			projectCfg.SharedPaths = strings.Join(parsedShared, ",")
+		}
 
 		if err := actions.SetupProjectFolder(&projectCfg); err != nil {
 			return c.Status(500).SendString("Folder Setup Failed: " + err.Error())
@@ -368,6 +384,8 @@ func StartUnifiedServer(cfg *parser.Config) {
 			DeployMode    *string `json:"deploy_mode"`
 			ReleaseAsset  *string `json:"release_asset"`
 			BinaryPath    *string `json:"binary_path"`
+			Subdir        *string `json:"subdir"`
+			SharedPaths   *string `json:"shared_paths"`
 		}
 
 		var req UpdateRequest
@@ -424,6 +442,20 @@ func StartUnifiedServer(cfg *parser.Config) {
 		}
 		if req.BinaryPath != nil {
 			appCfg.BinaryPath = *req.BinaryPath
+		}
+		if req.Subdir != nil {
+			normSub, err := actions.NormalizeSubdir(*req.Subdir)
+			if err != nil {
+				return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+			}
+			appCfg.Subdir = normSub
+		}
+		if req.SharedPaths != nil {
+			parsedShared, err := actions.ParseSharedPaths(*req.SharedPaths)
+			if err != nil {
+				return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+			}
+			appCfg.SharedPaths = strings.Join(parsedShared, ",")
 		}
 
 		// Port conflict check
@@ -1233,14 +1265,15 @@ type WebhookData struct {
 }
 
 type ParsedWebhookTrigger struct {
-	Kind      string
-	RepoURL   string
-	Branch    string
-	Hash      string
-	CommitMsg string
-	Action    string
-	TagName   string
-	Assets    []actions.GitHubAsset
+	Kind         string
+	RepoURL      string
+	Branch       string
+	Hash         string
+	CommitMsg    string
+	Action       string
+	TagName      string
+	Assets       []actions.GitHubAsset
+	ChangedFiles []string
 }
 
 func normalizeRepoURL(raw string) string {
@@ -1287,9 +1320,17 @@ func parseWebhookTrigger(eventHeader string, body []byte) (*ParsedWebhookTrigger
 			HTMLURL string `json:"html_url"`
 		} `json:"repository"`
 		HeadCommit struct {
-			ID      string `json:"id"`
-			Message string `json:"message"`
+			ID       string   `json:"id"`
+			Message  string   `json:"message"`
+			Added    []string `json:"added"`
+			Modified []string `json:"modified"`
+			Removed  []string `json:"removed"`
 		} `json:"head_commit"`
+		Commits []struct {
+			Added    []string `json:"added"`
+			Modified []string `json:"modified"`
+			Removed  []string `json:"removed"`
+		} `json:"commits"`
 		Release struct {
 			TagName         string                `json:"tag_name"`
 			TargetCommitish string                `json:"target_commitish"`
@@ -1324,12 +1365,32 @@ func parseWebhookTrigger(eventHeader string, body []byte) (*ParsedWebhookTrigger
 	}
 
 	if ev == "push" || payload.Ref != "" {
+		seen := make(map[string]bool)
+		var changed []string
+		addFiles := func(list []string) {
+			for _, f := range list {
+				if f != "" && !seen[f] {
+					seen[f] = true
+					changed = append(changed, f)
+				}
+			}
+		}
+		for _, cm := range payload.Commits {
+			addFiles(cm.Added)
+			addFiles(cm.Modified)
+			addFiles(cm.Removed)
+		}
+		addFiles(payload.HeadCommit.Added)
+		addFiles(payload.HeadCommit.Modified)
+		addFiles(payload.HeadCommit.Removed)
+
 		return &ParsedWebhookTrigger{
-			Kind:      "push",
-			RepoURL:   repo,
-			Branch:    payload.Ref,
-			Hash:      payload.HeadCommit.ID,
-			CommitMsg: payload.HeadCommit.Message,
+			Kind:         "push",
+			RepoURL:      repo,
+			Branch:       payload.Ref,
+			Hash:         payload.HeadCommit.ID,
+			CommitMsg:    payload.HeadCommit.Message,
+			ChangedFiles: changed,
 		}, nil
 	}
 
@@ -1473,10 +1534,16 @@ func handleWebhookDeploy(c fiber.Ctx, cfg *parser.Config) error {
 		}
 		deployed := 0
 		branchMismatch := false
+		subdirSkipped := 0
 		for _, dbProject := range projects {
 			if trig.Branch != "refs/heads/"+dbProject.Branch {
 				branchMismatch = true
 				logger.Info(fmt.Sprintf("Branch skip for %s: got %s, watching refs/heads/%s", dbProject.ServiceName, trig.Branch, dbProject.Branch), cfg)
+				continue
+			}
+			if !actions.ShouldDeployForChangedFiles(dbProject.Subdir, dbProject.SharedPaths, trig.ChangedFiles) {
+				subdirSkipped++
+				logger.Info(fmt.Sprintf("📂 Subdir skip for %s: no changed files under '%s'", dbProject.ServiceName, dbProject.Subdir), cfg)
 				continue
 			}
 			projectCfg, err := dbProject.ToConfig()
@@ -1500,8 +1567,13 @@ func handleWebhookDeploy(c fiber.Ctx, cfg *parser.Config) error {
 			deployed++
 			logger.Info(fmt.Sprintf("🚀 WEBHOOK TRIGGERED: %s (Commit: %s)", projectCfg.ServiceName, trig.Hash[:8]), projectCfg)
 		}
-		if deployed == 0 && branchMismatch {
-			return c.Status(200).SendString("branch mismatch")
+		if deployed == 0 {
+			if subdirSkipped > 0 {
+				return c.Status(200).SendString("no changes in subdir")
+			}
+			if branchMismatch {
+				return c.Status(200).SendString("branch mismatch")
+			}
 		}
 		return c.SendString("Deployment initiated")
 	}

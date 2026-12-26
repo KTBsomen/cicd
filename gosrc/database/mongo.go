@@ -97,8 +97,9 @@ func RegisterToMongo(cfg *parser.Config) error {
 
 	collection := client.Database("cicd").Collection("projects")
 	filter := bson.M{
-		"repo_url": cfg.RepoURL,
-		"branch":   cfg.Branch,
+		"repo_url":     cfg.RepoURL,
+		"branch":       cfg.Branch,
+		"service_name": cfg.ServiceName,
 	}
 	update := bson.M{
 		"$set": bson.M{
@@ -106,6 +107,7 @@ func RegisterToMongo(cfg *parser.Config) error {
 			"admin_email":  cfg.AdminEmail,
 			"service_dir":  cfg.ServiceDir,
 			"setup_type":   cfg.Setup,
+			"subdir":       cfg.Subdir,
 			"updated_at":   time.Now(),
 			"status":       "online",
 		},
@@ -145,10 +147,12 @@ func UpdateFleetDeployment(cfg *parser.Config, commitHash, releaseTag, releaseHa
 
 	collection := client.Database("cicd").Collection("projects")
 	filter := bson.M{
-		"repo_url": cfg.RepoURL,
-		"branch":   cfg.Branch,
+		"repo_url":     cfg.RepoURL,
+		"branch":       cfg.Branch,
+		"service_name": cfg.ServiceName,
 	}
 	setFields := bson.M{
+		"service_name": cfg.ServiceName,
 		"commit_hash":  commitHash,
 		"release_tag":  releaseTag,
 		"release_hash": releaseHash,
@@ -256,7 +260,8 @@ func startWatchLoop(cfg *parser.Config, callback func(*parser.Config)) error {
 			continue
 		}
 
-		// Extract commit_hash, release_tag, release_hash, and deploy_nonce for deduplication & target state
+		// Extract service_name, commit_hash, release_tag, release_hash, and deploy_nonce
+		serviceName, _ := fullDoc["service_name"].(string)
 		commitHash, _ := fullDoc["commit_hash"].(string)
 		releaseTag, _ := fullDoc["release_tag"].(string)
 		releaseHash, _ := fullDoc["release_hash"].(string)
@@ -264,7 +269,7 @@ func startWatchLoop(cfg *parser.Config, callback func(*parser.Config)) error {
 
 		// Dedup guard: skip if we processed this exact event recently
 		if commitHash != "" || releaseHash != "" || deployNonce != "<nil>" {
-			dedupKey := dedupHash(repoURL + ":" + commitHash + ":" + releaseHash + ":" + deployNonce)
+			dedupKey := dedupHash(repoURL + ":" + serviceName + ":" + commitHash + ":" + releaseHash + ":" + deployNonce)
 			if lastTime, loaded := recentDeploys.Load(dedupKey); loaded {
 				if time.Since(lastTime.(time.Time)) < 60*time.Second {
 					logger.Info(fmt.Sprintf("📡 Change stream: skipping duplicate event for %s (processed %.0fs ago)",
@@ -275,13 +280,16 @@ func startWatchLoop(cfg *parser.Config, callback func(*parser.Config)) error {
 			recentDeploys.Store(dedupKey, time.Now())
 		}
 
-		// Deploy ALL local projects registered under this repo URL
+		// Deploy matching local project(s) registered under this repo URL (and service_name when set)
 		projects, err := GetProjectsByRepoURL(repoURL)
 		if err != nil || len(projects) == 0 {
 			logger.Error("Change stream: no local projects found for repo: "+repoURL, cfg)
 			continue
 		}
 		for _, project := range projects {
+			if serviceName != "" && project.ServiceName != serviceName {
+				continue
+			}
 			appCfg, err := project.ToConfig()
 			if err != nil {
 				logger.Error("Change stream: failed to build config for "+project.ServiceName+": "+err.Error(), cfg)

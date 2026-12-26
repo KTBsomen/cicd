@@ -212,14 +212,20 @@ func RunHealthCheckWithEnv(ctx context.Context, cfg *parser.Config, scriptPath s
 	}
 	uidInt, _ := strconv.Atoi(u.Uid)
 	gidInt, _ := strconv.Atoi(u.Gid)
+	workDir, wErr := ResolveProjectWorkDir(cfg)
+	if wErr != nil {
+		workDir = filepath.Join(cfg.ServiceDir, "codebase")
+	}
 	cmd := exec.CommandContext(ctx, "bash", scriptPath)
-	cmd.Dir = filepath.Join(cfg.ServiceDir, "codebase")
+	cmd.Dir = workDir
 	cmd.Env = append(os.Environ(),
 		"HOME="+u.HomeDir,
 		"USER="+u.Username,
 		"CICD_PORT="+fmt.Sprintf("%d", cfg.Webhook),
 		"CICD_SERVICE_NAME="+cfg.ServiceName,
 		"CICD_SERVICE_DIR="+cfg.ServiceDir,
+		"CICD_CODEBASE_DIR="+filepath.Join(cfg.ServiceDir, "codebase"),
+		"CICD_WORK_DIR="+workDir,
 		"CICD_LOG_DIR="+filepath.Join(cfg.ServiceDir, ".cicdlog"),
 		"CICD_PID_FILE="+filepath.Join(cfg.ServiceDir, ".cicdlog", "app.pid"),
 	)
@@ -239,12 +245,13 @@ func RunHealthCheckWithEnv(ctx context.Context, cfg *parser.Config, scriptPath s
 //  F6 — Per-project deploy timeout
 // ═══════════════════════════════════════════════════════
 
-func getDeployTimeout(codebasePath string, globalSecs int) time.Duration {
+func getDeployTimeout(cfg *parser.Config, globalSecs int) time.Duration {
 	// Check for per-project override: .cicd/timeout
-	data, err := os.ReadFile(filepath.Join(codebasePath, ".cicd", "timeout"))
-	if err == nil {
-		if secs, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && secs > 0 {
-			return time.Duration(secs) * time.Second
+	if timeoutFile, ok := ResolveProjectCicdFile(cfg, "timeout"); ok {
+		if data, err := os.ReadFile(timeoutFile); err == nil {
+			if secs, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && secs > 0 {
+				return time.Duration(secs) * time.Second
+			}
 		}
 	}
 	if globalSecs <= 0 {
@@ -324,20 +331,40 @@ func SyncRepo(cfg *parser.Config, commitHash string) error {
 		if branchToClone == "" {
 			branchToClone = "main"
 		}
-		// Attempt clone with explicit branch first
-		err := RunAsUserWithContext(ctx, cfg, "git", "clone", "--branch", branchToClone, repoURL, ".")
+
+		sparseDirs, sparseErr := BuildSparseCheckoutDirs(cfg)
+		if sparseErr != nil {
+			cfg.ServiceDir = oldDir
+			return sparseErr
+		}
+
+		var err error
+		if len(sparseDirs) > 0 {
+			logger.Info(fmt.Sprintf("📂 Sparse cloning monorepo paths: %s", strings.Join(sparseDirs, ", ")), cfg)
+			err = RunAsUserWithContext(ctx, cfg, "git", "clone", "--filter=blob:none", "--sparse", "--branch", branchToClone, repoURL, ".")
+			if err != nil {
+				logger.Warn(fmt.Sprintf("⚠️  sparse clone --branch %s failed: %v. Retrying standard clone...", branchToClone, err), cfg)
+				err = RunAsUserWithContext(ctx, cfg, "git", "clone", "--branch", branchToClone, repoURL, ".")
+			}
+		} else {
+			err = RunAsUserWithContext(ctx, cfg, "git", "clone", "--branch", branchToClone, repoURL, ".")
+		}
 		if err != nil {
 			logger.Warn(fmt.Sprintf("⚠️  git clone --branch %s failed: %v. Retrying default branch clone...", branchToClone, err), cfg)
 			err = RunAsUserWithContext(ctx, cfg, "git", "clone", repoURL, ".")
 		}
+		if err == nil && len(sparseDirs) > 0 {
+			if spErr := applySparseCheckout(ctx, cfg, codebasePath, sparseDirs); spErr != nil {
+				cfg.ServiceDir = oldDir
+				return spErr
+			}
+		}
+		if err == nil && commitHash != "" {
+			_ = RunAsUserWithContext(ctx, cfg, "git", "checkout", commitHash)
+		}
 		cfg.ServiceDir = oldDir
 		if err != nil {
 			return fmt.Errorf("git clone failed: %v", err)
-		}
-		if commitHash != "" {
-			cfg.ServiceDir = codebasePath
-			_ = RunAsUserWithContext(ctx, cfg, "git", "checkout", commitHash)
-			cfg.ServiceDir = oldDir
 		}
 		return nil
 	}
@@ -348,6 +375,18 @@ func SyncRepo(cfg *parser.Config, commitHash string) error {
 	defer func() { cfg.ServiceDir = oldDir }()
 
 	_ = RunAsUserWithContext(ctx, cfg, "git", "remote", "set-url", "origin", repoURL)
+
+	sparseDirs, sparseErr := BuildSparseCheckoutDirs(cfg)
+	if sparseErr != nil {
+		return sparseErr
+	}
+	if len(sparseDirs) > 0 {
+		if spErr := applySparseCheckout(ctx, cfg, codebasePath, sparseDirs); spErr != nil {
+			return spErr
+		}
+	} else if _, statErr := os.Stat(filepath.Join(codebasePath, ".git", "info", "sparse-checkout")); statErr == nil {
+		_ = RunAsUserWithContext(ctx, cfg, "git", "sparse-checkout", "disable")
+	}
 
 	branchToFetch := cfg.Branch
 	if branchToFetch == "" {
@@ -384,6 +423,26 @@ func SyncRepo(cfg *parser.Config, commitHash string) error {
 	return nil
 }
 
+// applySparseCheckout configures cone-mode sparse checkout (keeping root files + target dirs).
+func applySparseCheckout(ctx context.Context, cfg *parser.Config, codebasePath string, sparseDirs []string) error {
+	oldDir := cfg.ServiceDir
+	cfg.ServiceDir = codebasePath
+	defer func() { cfg.ServiceDir = oldDir }()
+
+	args := append([]string{"sparse-checkout", "set", "--cone"}, sparseDirs...)
+	if err := RunAsUserWithContext(ctx, cfg, "git", args...); err != nil {
+		// Fallback for older Git versions that require explicit init --cone first
+		if initErr := RunAsUserWithContext(ctx, cfg, "git", "sparse-checkout", "init", "--cone"); initErr != nil {
+			return fmt.Errorf("git sparse-checkout init failed: %w", initErr)
+		}
+		setArgs := append([]string{"sparse-checkout", "set"}, sparseDirs...)
+		if setErr := RunAsUserWithContext(ctx, cfg, "git", setArgs...); setErr != nil {
+			return fmt.Errorf("git sparse-checkout set failed: %w", setErr)
+		}
+	}
+	return nil
+}
+
 // ═══════════════════════════════════════════════════════
 //  RunDeployment — F6, F11, F8
 // ═══════════════════════════════════════════════════════
@@ -391,6 +450,10 @@ func SyncRepo(cfg *parser.Config, commitHash string) error {
 func RunDeployment(cfg *parser.Config) error {
 	originalDir := cfg.ServiceDir
 	codebasePath := filepath.Join(originalDir, "codebase")
+	workDir, err := ResolveProjectWorkDir(cfg)
+	if err != nil {
+		return err
+	}
 	logDir := filepath.Join(originalDir, ".cicdlog")
 	logPath := filepath.Join(logDir, "deploy.log")
 
@@ -404,11 +467,11 @@ func RunDeployment(cfg *parser.Config) error {
 	defer logFile.Close()
 
 	// Get deploy timeout
-	timeout := getDeployTimeout(codebasePath, cfg.DeployTimeout)
+	timeout := getDeployTimeout(cfg, cfg.DeployTimeout)
 
 	// 1. Run Install Script (if exists and changed)
-	installScript := filepath.Join(codebasePath, ".cicd", "install.sh")
-	if _, err := os.Stat(installScript); err == nil {
+	installScript, installExists := ResolveProjectCicdFile(cfg, "install.sh")
+	if installExists {
 		currentHash, _ := GetFileHash(installScript)
 		hashFile := filepath.Join(logDir, "install.hash")
 		lastHash, _ := os.ReadFile(hashFile)
@@ -467,9 +530,11 @@ func RunDeployment(cfg *parser.Config) error {
 				"CICD_PORT="+fmt.Sprintf("%d", cfg.Webhook),
 				"CICD_LOG_DIR="+logDir,
 				"CICD_PID_FILE="+filepath.Join(logDir, "app.pid"),
-				"CICD_SERVICE_NAME="+cfg.ServiceName,
-				"CICD_SERVICE_DIR="+cfg.ServiceDir,
-				"CICD_BINARY_PATH="+cfg.BinaryFullPath,
+				"CICD_SERVICE_NAME=" + cfg.ServiceName,
+				"CICD_SERVICE_DIR=" + cfg.ServiceDir,
+				"CICD_CODEBASE_DIR=" + codebasePath,
+				"CICD_WORK_DIR=" + workDir,
+				"CICD_BINARY_PATH=" + cfg.BinaryFullPath,
 				"CICD_RELEASE_TAG="+cfg.ReleaseTag,
 				"CICD_RELEASE_HASH="+cfg.ReleaseHash,
 			)
@@ -499,7 +564,7 @@ func RunDeployment(cfg *parser.Config) error {
 
 			cmd := exec.CommandContext(ctx, "bash", scriptToRun)
 
-			cmd.Dir = codebasePath
+			cmd.Dir = workDir
 			cmd.Stdout = logFile
 			cmd.Stderr = logFile
 			cmd.Env = env
@@ -595,23 +660,29 @@ func RollbackToDeployment(cfg *parser.Config, commitHash, releaseTag, releaseHas
 	// EC-11: Full clean for rollback only (removes node_modules etc.)
 	// EC-14: Only clean if install.sh differs
 	hashFile := filepath.Join(oldDir, ".cicdlog", "install.hash")
-	newInstallHash, _ := GetFileHash(filepath.Join(codebasePath, ".cicd", "install.sh"))
+	cfg.ServiceDir = oldDir
+	installFile, _ := ResolveProjectCicdFile(cfg, "install.sh")
+	newInstallHash, _ := GetFileHash(installFile)
 	oldInstallHash, _ := os.ReadFile(hashFile)
 
 	if string(oldInstallHash) != newInstallHash {
 		logger.Info("🧹 install.sh differs — running full clean for rollback", cfg)
+		cfg.ServiceDir = codebasePath
 		RunAsUserWithContext(ctx, cfg, "git", "clean", "-fdx")
+		cfg.ServiceDir = oldDir
 		os.Remove(hashFile) // Force reinstall
 	}
-
-	cfg.ServiceDir = oldDir
 
 	// 2b. Restore matching release binary (local cache first, then GitHub Release tag)
 	cfg.ReleaseTag = releaseTag
 	cfg.ReleaseHash = releaseHash
 	cfg.BinaryFullPath = ""
-	if IsReleaseModeEnabled(cfg, codebasePath) {
-		restoredPath, ok, err := RestoreCachedRelease(cfg, codebasePath, releaseHash)
+	workDir, wErr := ResolveProjectWorkDir(cfg)
+	if wErr != nil {
+		workDir = codebasePath
+	}
+	if IsReleaseModeEnabled(cfg, workDir) || IsReleaseModeEnabled(cfg, codebasePath) {
+		restoredPath, ok, err := RestoreCachedRelease(cfg, workDir, releaseHash)
 		if err != nil {
 			logger.Warn(fmt.Sprintf("⚠️ Cached release restore failed: %v — trying GitHub Release", err), cfg)
 		}
@@ -619,7 +690,7 @@ func RollbackToDeployment(cfg *parser.Config, commitHash, releaseTag, releaseHas
 			cfg.BinaryFullPath = restoredPath
 			logger.Info(fmt.Sprintf("♻️  Restored cached release binary (%s) for rollback", truncHash(releaseHash)), cfg)
 		} else {
-			placedPath, relTag, relHash, _, errRel := syncAndPlaceReleaseBinary(cfg, codebasePath, releaseTag)
+			placedPath, relTag, relHash, _, errRel := syncAndPlaceReleaseBinary(cfg, workDir, releaseTag)
 			if errRel != nil {
 				logger.Error("Rollback release fetch failed: "+errRel.Error(), cfg)
 				database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
@@ -680,9 +751,8 @@ func PostDeployHealthCheck(cfg *parser.Config, hash, trigger string, depth int) 
 	restarts := 0
 
 	// Check for custom health check script
-	healthScript := filepath.Join(cfg.ServiceDir, "codebase", ".cicd", "health.sh")
-	if _, err := os.Stat(healthScript); err == nil {
-		logger.Info("🩺 Found custom health check script at .cicd/health.sh. Executing...", cfg)
+	if healthScript, ok := ResolveProjectCicdFile(cfg, "health.sh"); ok {
+		logger.Info(fmt.Sprintf("🩺 Found custom health check script at %s. Executing...", healthScript), cfg)
 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -848,8 +918,14 @@ func FullDeployPipeline(cfg *parser.Config, commitHash, commitMsg string) {
 	}
 
 	codebasePath := filepath.Join(cfg.ServiceDir, "codebase")
-	if IsReleaseModeEnabled(cfg, codebasePath) {
-		placedPath, relTag, relHash, assetName, err := syncAndPlaceReleaseBinary(cfg, codebasePath, cfg.ReleaseTag)
+	workDir, wErr := ResolveProjectWorkDir(cfg)
+	if wErr != nil {
+		logger.Error("Invalid Subdir: "+wErr.Error(), cfg)
+		database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
+		return
+	}
+	if IsReleaseModeEnabled(cfg, workDir) || IsReleaseModeEnabled(cfg, codebasePath) {
+		placedPath, relTag, relHash, assetName, err := syncAndPlaceReleaseBinary(cfg, workDir, cfg.ReleaseTag)
 		if err != nil {
 			logger.Error("Release Fetch Failed: "+err.Error(), cfg)
 			database.SetDeployStatusByDir(cfg.ServiceDir, "failed")

@@ -41,6 +41,8 @@ type Project struct {
 	DeployMode      string    `json:"deploy_mode"`
 	ReleaseAsset    string    `json:"release_asset"`
 	BinaryPath      string    `json:"binary_path"`
+	Subdir          string    `json:"subdir"`
+	SharedPaths     string    `json:"shared_paths"`
 	LastReleaseTag  string    `json:"last_release_tag"`
 	LastReleaseHash string    `json:"last_release_hash"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -115,6 +117,8 @@ func InitDB(cfg *parser.Config) error {
 		deploy_mode     TEXT DEFAULT 'source',
 		release_asset   TEXT DEFAULT '',
 		binary_path     TEXT DEFAULT '',
+		subdir          TEXT DEFAULT '',
+		shared_paths    TEXT DEFAULT '',
 		last_release_tag  TEXT DEFAULT '',
 		last_release_hash TEXT DEFAULT '',
 		created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -161,6 +165,8 @@ func InitDB(cfg *parser.Config) error {
 	ensureColumn("users", "deploy_mode", "TEXT DEFAULT 'source'")
 	ensureColumn("users", "release_asset", "TEXT DEFAULT ''")
 	ensureColumn("users", "binary_path", "TEXT DEFAULT ''")
+	ensureColumn("users", "subdir", "TEXT DEFAULT ''")
+	ensureColumn("users", "shared_paths", "TEXT DEFAULT ''")
 	ensureColumn("users", "last_release_tag", "TEXT DEFAULT ''")
 	ensureColumn("users", "last_release_hash", "TEXT DEFAULT ''")
 	ensureColumn("commit_history", "release_tag", "TEXT DEFAULT ''")
@@ -408,14 +414,15 @@ func RegisterProject(cfg *parser.Config) error {
 	INSERT INTO users (
 		serviceName, serviceUser, repoURL, branch, publicIp, 
 		webhook, adminEmail, serviceDir, user, githubToken, githubUsername, sudoPass, webhookSecret, mongodb_uri,
-		deploy_mode, release_asset, binary_path
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		deploy_mode, release_asset, binary_path, subdir, shared_paths
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(repoURL, branch, serviceName) DO UPDATE SET
 		serviceName=excluded.serviceName, serviceUser=excluded.serviceUser, publicIp=excluded.publicIp, 
 		webhook=excluded.webhook, adminEmail=excluded.adminEmail, serviceDir=excluded.serviceDir, 
 		user=excluded.user, githubToken=excluded.githubToken, githubUsername=excluded.githubUsername,
 		sudoPass=excluded.sudoPass, webhookSecret=excluded.webhookSecret, mongodb_uri=excluded.mongodb_uri,
-		deploy_mode=excluded.deploy_mode, release_asset=excluded.release_asset, binary_path=excluded.binary_path`
+		deploy_mode=excluded.deploy_mode, release_asset=excluded.release_asset, binary_path=excluded.binary_path,
+		subdir=excluded.subdir, shared_paths=excluded.shared_paths`
 
 	_, err := DB.Exec(query,
 		cfg.ServiceName,
@@ -435,6 +442,8 @@ func RegisterProject(cfg *parser.Config) error {
 		deployMode,
 		cfg.ReleaseAsset,
 		cfg.BinaryPath,
+		cfg.Subdir,
+		cfg.SharedPaths,
 	)
 
 	if err != nil {
@@ -457,7 +466,7 @@ func UpdateProject(id string, cfg *parser.Config) error {
 		serviceName=?, serviceUser=?, repoURL=?, branch=?, publicIp=?, 
 		webhook=?, adminEmail=?, serviceDir=?, user=?, githubToken=?, githubUsername=?,
 		sudoPass=?, webhookSecret=?, mongodb_uri=?,
-		deploy_mode=?, release_asset=?, binary_path=?
+		deploy_mode=?, release_asset=?, binary_path=?, subdir=?, shared_paths=?
 	WHERE id=?`
 
 	_, err := DB.Exec(query,
@@ -478,6 +487,8 @@ func UpdateProject(id string, cfg *parser.Config) error {
 		deployMode,
 		cfg.ReleaseAsset,
 		cfg.BinaryPath,
+		cfg.Subdir,
+		cfg.SharedPaths,
 		id,
 	)
 
@@ -496,6 +507,7 @@ const projectSelectCols = `
 	COALESCE(is_pinned,0), COALESCE(deploy_status,'idle'),
 	COALESCE(lastCommitHash,''), COALESCE(lastCommitMsg,''),
 	COALESCE(deploy_mode,'source'), COALESCE(release_asset,''), COALESCE(binary_path,''),
+	COALESCE(subdir,''), COALESCE(shared_paths,''),
 	COALESCE(last_release_tag,''), COALESCE(last_release_hash,'')`
 
 type rowScanner interface {
@@ -509,7 +521,7 @@ func scanProject(s rowScanner) (*Project, error) {
 		&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User,
 		&p.GithubToken, &p.GithubUsername, &p.SudoPass, &p.WebhookSecret, &p.MongoDBURI,
 		&pinned, &p.DeployStatus, &p.LastCommitHash, &p.LastCommitMsg,
-		&p.DeployMode, &p.ReleaseAsset, &p.BinaryPath, &p.LastReleaseTag, &p.LastReleaseHash,
+		&p.DeployMode, &p.ReleaseAsset, &p.BinaryPath, &p.Subdir, &p.SharedPaths, &p.LastReleaseTag, &p.LastReleaseHash,
 	)
 	if err != nil {
 		return nil, err
@@ -618,6 +630,8 @@ func (p *Project) ToConfig() (*parser.Config, error) {
 		DeployMode:    deployMode,
 		ReleaseAsset:  p.ReleaseAsset,
 		BinaryPath:    p.BinaryPath,
+		Subdir:        p.Subdir,
+		SharedPaths:   p.SharedPaths,
 	}
 
 	// Enrich with gateway-level settings from the settings table.

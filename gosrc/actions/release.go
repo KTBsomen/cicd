@@ -186,6 +186,15 @@ func ResolveExplicitAssetPattern(cfg *parser.Config, codebasePath string) string
 	if cfg != nil && strings.TrimSpace(cfg.ReleaseAsset) != "" {
 		return strings.TrimSpace(cfg.ReleaseAsset)
 	}
+	if cfg != nil && cfg.ServiceDir != "" {
+		if assetFile, ok := ResolveProjectCicdFile(cfg, "asset"); ok {
+			if data, err := os.ReadFile(assetFile); err == nil {
+				if line := strings.TrimSpace(string(data)); line != "" {
+					return line
+				}
+			}
+		}
+	}
 	if codebasePath != "" {
 		data, err := os.ReadFile(filepath.Join(codebasePath, ".cicd", "asset"))
 		if err == nil {
