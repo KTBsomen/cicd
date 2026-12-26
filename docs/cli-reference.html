@@ -116,12 +116,12 @@
           <tr>
             <td><code>history</code></td>
             <td><code>cicd history &lt;service&gt;</code></td>
-            <td>Displays the deployment history list, timestamps, status, and authors.</td>
+            <td>Displays the deployment history list, commit hashes, release tags/hashes, status, and triggers.</td>
           </tr>
           <tr>
             <td><code>rollback</code></td>
             <td><code>cicd rollback &lt;service&gt; &lt;hash&gt;</code></td>
-            <td>Rolls back the environment state to a previous commit. <strong>Skips the install.sh hash check</strong> to force environment re-evaluation.</td>
+            <td>Rolls back the environment state to a previous commit and matching release binary. <strong>Skips the install.sh hash check</strong> to force environment re-evaluation.</td>
           </tr>
           <tr>
             <td><code>reinstall</code></td>
@@ -132,6 +132,11 @@
             <td><code>doctor</code></td>
             <td><code>cicd doctor</code></td>
             <td>Runs automated system-level diagnostic health checks on ports, SQLite database connection (<code>/etc/cicd/data/cicd.db</code>), and SMTP availability.</td>
+          </tr>
+          <tr>
+            <td><code>update</code> / <code>upgrade</code></td>
+            <td><code>cicd update [--tag vX] [--force] [--repo URL]</code></td>
+            <td>Fetches the latest CICD binary from GitHub Releases, verifies ELF architecture, replaces the executable atomically, and restarts the systemd daemon.</td>
           </tr>
           <tr>
             <td><code>uninstall</code></td>
@@ -197,7 +202,32 @@
           <tr>
             <td><code>--git-password</code></td>
             <td>—</td>
-            <td>Token or password for accessing private repositories.</td>
+            <td>Token or password for accessing private repositories and private GitHub Releases.</td>
+          </tr>
+          <tr>
+            <td><code>--deploy-mode</code></td>
+            <td><code>source</code></td>
+            <td>Set to <code>source</code> (Git only) or <code>release</code> (Git code/configs + GitHub Release binary).</td>
+          </tr>
+          <tr>
+            <td><code>--release-asset</code></td>
+            <td><em>auto-detect</em></td>
+            <td>Exact asset filename, glob, or template (e.g. <code>app-{{os}}-{{arch}}</code>) when <code>--deploy-mode release</code> is used. Blank enables filename + ELF probing.</td>
+          </tr>
+          <tr>
+            <td><code>--binary-path</code></td>
+            <td><code>&lt;asset&gt;</code></td>
+            <td>Relative destination inside the working directory (e.g. <code>target/release/app</code>) where the downloaded release binary is placed.</td>
+          </tr>
+          <tr>
+            <td><code>--subdir</code></td>
+            <td>—</td>
+            <td>Monorepo subdirectory to deploy (e.g. <code>server</code>). Enables cone-mode sparse checkout and changed-path webhook filtering.</td>
+          </tr>
+          <tr>
+            <td><code>--shared-paths</code></td>
+            <td>—</td>
+            <td>Comma-separated shared monorepo directories (e.g. <code>shared,proto</code>) to include alongside <code>--subdir</code> and watch on push webhooks.</td>
           </tr>
           <tr>
             <td><code>--service-name</code></td>

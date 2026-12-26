@@ -60,14 +60,60 @@
       <!-- ─── Folder Structure ─── -->
       <h2 id="structure">Folder Structure</h2>
       <pre><code>your-project/
-├── .cicd/
-│   ├── install.sh      ← Download dependencies & packages (runs on content change)
-│   ├── run.sh           ← Compile/build & start your application (runs every deploy)
+├── .cicd/               ← Or &lt;subdir&gt;/.cicd/ for monorepos
+│   ├── install.sh       ← Download dependencies &amp; packages (runs on content change)
+│   ├── run.sh           ← Compile/build (or launch $CICD_BINARY_PATH) on every deploy
 │   ├── health.sh        ← (Optional) Custom health verification loop
+│   ├── asset            ← (Optional) Exact asset name or pattern e.g. app-{{os}}-{{arch}}
 │   └── timeout          ← (Optional) Deploy timeout override in seconds
 ├── src/
 ├── package.json
 └── ...</code></pre>
+
+      <!-- ─── Environment Variables ─── -->
+      <h2 id="env-vars">Injected Environment Variables</h2>
+      <p>CICD automatically injects these environment variables into <code>install.sh</code>, <code>run.sh</code>, and <code>health.sh</code>:</p>
+      <table>
+        <thead>
+          <tr><th>Variable</th><th>Description</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>$CICD_PORT</code></td><td>Configured port for this project.</td></tr>
+          <tr><td><code>$CICD_SERVICE_NAME</code></td><td>Unique service slug (great for PM2/Docker naming).</td></tr>
+          <tr><td><code>$CICD_SERVICE_DIR</code></td><td>Base deployment folder (e.g. <code>/home/app-abc123</code>).</td></tr>
+          <tr><td><code>$CICD_CODEBASE_DIR</code></td><td>Git repository root (<code>&lt;ServiceDir&gt;/codebase</code>).</td></tr>
+          <tr><td><code>$CICD_WORK_DIR</code></td><td>Execution working dir (<code>codebase/</code> or <code>codebase/&lt;subdir&gt;/</code>).</td></tr>
+          <tr><td><code>$CICD_LOG_DIR</code></td><td>Project log folder (<code>&lt;ServiceDir&gt;/.cicdlog</code>).</td></tr>
+          <tr><td><code>$CICD_PID_FILE</code></td><td>Path where Tier 3 managers (PM2, background processes) should write PID.</td></tr>
+          <tr><td><code>$CICD_BINARY_PATH</code></td><td>Full path to the placed release binary (when Release Binary mode is active).</td></tr>
+          <tr><td><code>$CICD_RELEASE_TAG</code></td><td>Resolved GitHub Release tag (e.g. <code>v1.2.3</code> or <code>latest</code>).</td></tr>
+          <tr><td><code>$CICD_RELEASE_HASH</code></td><td>Deterministic release artifact hash recorded in history.</td></tr>
+        </tbody>
+      </table>
+
+      <!-- ─── Pre-built Binary & Monorepo Examples ─── -->
+      <h2 id="release-binary-hook">Pre-Built Binary &amp; Monorepo Examples</h2>
+      <p>When deploying a pre-compiled Rust/Go binary from GitHub Releases (alongside repo templates, configs, or static assets), you do not need a compiler on your VPS:</p>
+      <pre><code># .cicd/asset (optional — overrides auto/ELF detection)
+my-rust-server-{{os}}-{{arch}}</code></pre>
+      <pre><code># .cicd/run.sh (or server/.cicd/run.sh in a monorepo)
+#!/bin/bash
+set -e
+
+# cwd is already codebase/ (or codebase/server/ for monorepos),
+# so ./templates, ./static, and ./config.toml resolve right next to the binary.
+"$CICD_BINARY_PATH" > app.log 2>&1 &
+echo $! > "$CICD_PID_FILE"</code></pre>
+
+      <div class="callout callout-warn">
+        <div class="callout-title"><i data-lucide="alert-triangle" class="icon-rose" style="margin-right: 0.4rem;"></i> Usual Mistakes to Avoid</div>
+        <p>
+          • <strong>Do not put app builds or binary downloads inside <code>install.sh</code>:</strong> <code>install.sh</code> is hash-cached and skipped when unmodified.<br>
+          • <strong>Do not hardcode <code>/root/...</code> paths:</strong> Scripts run as an unprivileged user inside <code>$CICD_WORK_DIR</code>.<br>
+          • <strong>Do not leave <code>chmod +x</code> out or overwrite live binaries manually:</strong> CICD stops the old app before placing <code>$CICD_BINARY_PATH</code> to avoid Linux <code>ETXTBSY</code> errors.<br>
+          • <strong>Rust <code>current_exe()</code> vs <code>current_dir()</code>:</strong> If your Rust binary loads <code>templates/</code> relative to the executable instead of working directory, keep <code>BinaryPath</code> blank so CICD drops the binary directly at <code>$CICD_WORK_DIR/&lt;asset&gt;</code> right beside those folders.
+        </p>
+      </div>
 
       <!-- ─── install.sh ─── -->
       <h2 id="install-sh">install.sh — Dependency Downloads</h2>

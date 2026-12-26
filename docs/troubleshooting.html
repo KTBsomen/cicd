@@ -114,6 +114,39 @@ pm2 pid "$CICD_SERVICE_NAME" > "$CICD_PID_FILE"</code></pre>
         </div>
       </div>
 
+      <div class="step">
+        <div class="step-num">6</div>
+        <div>
+          <h4>Release Binary Not Updating When Overwriting the Same <code>latest</code> Tag</h4>
+          <p><strong>Symptom:</strong> You deleted an old binary on an already-published GitHub Release (e.g. <code>latest</code>) and uploaded a new one in the GitHub UI, but your servers didn’t redeploy.</p>
+          <p><strong>Cause:</strong> Swapping assets on an already-published release does not fire a new GitHub <code>push</code> or <code>release.published</code> webhook.</p>
+          <p><strong>Solution:</strong> Either publish a new tag each release (<code>gh release create v1.0.2 ./dist/*</code>), or trigger a deploy after uploading via the Dashboard <strong>Deploy</strong> button or an HMAC-signed <code>POST /webhook/deploy</code> with <code>{"repo_url":"..."}</code>. CICD computes a fresh <code>release_hash</code> from the new asset ID/timestamp and rolls out across your fleet.</p>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">7</div>
+        <div>
+          <h4>"Release has no assets" or "Multiple linux/amd64 binaries found"</h4>
+          <p><strong>Symptom:</strong> A GitHub Action triggered a release webhook before finishing asset uploads, or failed listing multiple same-architecture binaries (e.g. <code>api</code> and <code>worker</code>).</p>
+          <p><strong>Solution:</strong></p>
+          <ul>
+            <li><strong>Empty release race:</strong> In CI, create the release as a <strong>draft</strong>, upload all binaries, and <strong>publish</strong> as the final step—or call <code>POST /webhook/deploy</code> with <code>{"repo_url":"..."}</code> at the end of the workflow.</li>
+            <li><strong>Multiple same-arch binaries:</strong> ELF inspection refuses to guess between two valid executables for the same CPU architecture. Select the exact asset in the Dashboard using <strong>Fetch Assets</strong>, pass <code>--release-asset</code>, or add <code>.cicd/asset</code> to your repo.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="step-num">8</div>
+        <div>
+          <h4>Monorepo Skips Deploy (or Needs Root/Shared Files)</h4>
+          <p><strong>Symptom:</strong> Commits to your monorepo return <code>200 no changes in subdir</code>, or your backend needs a shared folder outside <code>subdir</code>.</p>
+          <p><strong>Cause:</strong> Push webhook filtering intentionally skips commits that only touch sibling folders like <code>flutter/</code>.</p>
+          <p><strong>Solution:</strong> Add shared folders (e.g. <code>shared,proto</code>) to <strong>Shared Paths</strong> (<code>--shared-paths</code>). Root-level workspace files (<code>Cargo.toml</code>, <code>package.json</code>, <code>go.work</code>) are already included automatically by cone-mode sparse checkout and trigger deploys when edited.</p>
+        </div>
+      </div>
+
       <!-- ─── FAQ ─── -->
       <h2 id="faq" style="margin-top:3rem;">Frequently Asked Questions</h2>
 
@@ -160,13 +193,21 @@ pm2 pid "$CICD_SERVICE_NAME" > "$CICD_PID_FILE"</code></pre>
       </div>
 
       <div class="faq-item">
+        <div class="faq-q">How does deleting a project work? Does it clean up files on disk? <span class="arrow">▼</span></div>
+        <div class="faq-a">
+          <div class="faq-a-inner">
+            <strong>Yes.</strong> Deleting a project stops the running process, safely removes the project's deployment directory (<code>service_dir</code>) and temporary sudoers entry, deletes its SQLite record, and removes its entry from MongoDB if fleet sync is enabled.
+          </div>
+        </div>
+      </div>
+
+      <div class="faq-item">
         <div class="faq-q">How do I update the CICD binary? <span class="arrow">▼</span></div>
         <div class="faq-a">
           <div class="faq-a-inner">
-            To update the orchestrator daemon to the latest release, run the universal script:
-            <pre style="margin-top:0.5rem; margin-bottom:0.5rem;"><code>curl -fsSL https://github.com/KTBsomen/cicd/releases/latest/download/install.sh | sh
-cicd restart</code></pre>
-            The background systemd service will reload and apply the update without interrupting your running applications.
+            Run the built-in self-updater on your server—it fetches the latest release for your OS/architecture, verifies the ELF binary, replaces the executable atomically, and restarts the systemd daemon:
+            <pre style="margin-top:0.5rem; margin-bottom:0.5rem;"><code>sudo cicd update</code></pre>
+            You can also check for updates and click <strong>Update &amp; Restart</strong> directly inside <strong>Infrastructure Control</strong> in the web dashboard.
           </div>
         </div>
       </div>

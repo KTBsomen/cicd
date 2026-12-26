@@ -65,57 +65,57 @@
       <div class="step">
         <div class="step-num">1</div>
         <div>
-          <h4>Webhook POST & Security Handshake</h4>
-          <p>Your Git host (GitHub/GitLab) sends a JSON POST payload to the orchestrator listening port (default: <code>9641</code>). If a <code>--webhook-secret</code> was set, CICD verifies the payload authenticity using the <code>X-Hub-Signature-256</code> header and a local HMAC-SHA256 handshake. Unauthorized requests are instantly rejected.</p>
+          <h4>Webhook POST &amp; Security Handshake</h4>
+          <p><code>POST /</code> and <code>POST /webhook/deploy</code> accept GitHub <code>push</code> webhooks, GitHub <code>release</code> (<code>published</code>/<code>released</code>) webhooks, and minimal HMAC-signed API deploy triggers (<code>{"repo_url":"..."}</code>). If <code>--webhook-secret</code> is set, CICD verifies <code>X-Hub-Signature-256</code> (and optional <code>X-CICD-Timestamp</code> within ±60s to block replay attacks).</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">2</div>
         <div>
-          <h4>Project Mapping & Branch Filter</h4>
-          <p>CICD looks up the project in its local SQLite database (located at the hardcoded path <code>/etc/cicd/data/cicd.db</code>) using the incoming repository URL. If found, it validates the payload branch against the configured branch (e.g., <code>refs/heads/main</code>). Mismatched branches are safely ignored.</p>
+          <h4>Project Mapping, Branch &amp; Monorepo Filter</h4>
+          <p>CICD looks up all registered projects for the repo URL in <code>/etc/cicd/data/cicd.db</code> and validates the configured branch. For monorepos with <code>subdir</code> set, push events that only modify unrelated directories (e.g. <code>flutter/</code>) are skipped unless they touch <code>subdir</code>, <code>shared_paths</code>, <code>.cicd/</code>, or root-level workspace files.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">3</div>
         <div>
           <h4>Pin Check Bypass</h4>
-          <p>If the project has been "pinned" to a specific commit (using the dashboard or <code>cicd pin</code>), CICD records the new commit in the database history but <strong>skips</strong> starting the build pipeline to protect your active environment.</p>
+          <p>If the project has been "pinned" (using the dashboard or <code>cicd pin</code>), CICD records the new commit/release snapshot in history but <strong>skips</strong> starting the build pipeline to protect your active environment.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">4</div>
         <div>
           <h4>Queue Enqueueing (First-In, Single-Active)</h4>
-          <p>To avoid race conditions and CPU thrashing, CICD has a <strong>per-project deployment queue</strong>. If a deployment is already running for a project, the new deployment is placed in a single-slot buffer. If multiple new commits arrive while a build is running, intermediate commits are discarded and only the <strong>latest commit</strong> wins.</p>
+          <p>To avoid race conditions and CPU thrashing, CICD has a <strong>per-project deployment queue</strong>. If a deployment is already running for a project, only the latest pending deploy is kept in the buffer.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">5</div>
         <div>
-          <h4>Sync Repository (Safe Pull)</h4>
-          <p>CICD changes directory to the project's sandboxed path, resets tracked changes to HEAD to clear any local modifications, fetches the latest commits, and resets hard to the origin branch tip.</p>
+          <h4>Sync Repository (Full or Sparse Cone Checkout)</h4>
+          <p>CICD resets tracked changes and syncs <code>codebase/</code>. When <code>subdir</code> is set, it uses <code>git clone --filter=blob:none --sparse</code> and <code>git sparse-checkout set --cone</code> so only root files, <code>subdir</code>, and <code>shared_paths</code> exist on disk.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">6</div>
         <div>
-          <h4>Install & Download Phase</h4>
-          <p>If <code>.cicd/install.sh</code> exists, the orchestrator checks its SHA256 hash. If it matches the previously run hash, it is skipped. If not, it grants temporary, limited NOPASSWD sudo access to the service user, executes the install script with a timeout (default 30 min), and updates the cached hash.</p>
+          <h4>Release Binary Fetch, ELF Probe &amp; Safe Swap (Release Mode)</h4>
+          <p>When <code>deploy_mode</code> is <code>release</code> (or <code>release_asset</code> / <code>.cicd/asset</code> is set), CICD resolves the release asset by explicit pattern, filename scoring, or 64-byte ELF magic-byte Range probing (<code>debug/elf</code>). It stages and caches up to 5 versions in <code>.cicdlog/releases/&lt;release_hash&gt;/</code>, stops the running process to prevent Linux <code>ETXTBSY</code>, places the executable (or safely extracts <code>.tar.gz</code>) into the working directory, and exports <code>$CICD_BINARY_PATH</code>.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">7</div>
         <div>
-          <h4>Run & Compilation Phase</h4>
-          <p>CICD detects if any pre-existing process is listening on your application's port and kills it to prevent port binding collisions. It then starts the application via <code>.cicd/run.sh</code> under the sandboxed service user context. The compilation/build steps (like <code>npm run build</code> or <code>go build</code>) run inside this phase, ensuring new code gets built on every webhook pull.</p>
+          <h4>Install &amp; Run Phase</h4>
+          <p>CICD resolves <code>.cicd/install.sh</code> and <code>.cicd/run.sh</code> inside <code>codebase/&lt;subdir&gt;/.cicd/</code> (with root <code>.cicd/</code> fallback). <code>install.sh</code> is SHA-256 cached; <code>run.sh</code> runs on every deploy after stopping any previous instance.</p>
         </div>
       </div>
       <div class="step">
         <div class="step-num">8</div>
         <div>
-          <h4>Post-Deploy Health Check & Auto-Rollback</h4>
-          <p>CICD waits for 15 seconds to let the application stabilize. It then executes <code>.cicd/health.sh</code> (or verifies the PID/restarts if no script is present). If the check passes, the deployment is marked success. If it fails, CICD automatically rolls back the environment to the previous stable commit.</p>
+          <h4>Post-Deploy Health Check &amp; Dual Auto-Rollback</h4>
+          <p>CICD waits 15 seconds and runs <code>.cicd/health.sh</code> (or checks process liveness). If it fails, CICD automatically rolls back <strong>both</strong> the Git <code>commit_hash</code> and its matching <code>release_hash</code> binary (using the local <code>.cicdlog/releases/</code> cache first, or re-fetching the tag from GitHub).</p>
         </div>
       </div>
 
@@ -146,8 +146,9 @@
       <h2 id="sync">4. Fleet Sync via MongoDB Atlas</h2>
       <p>Managing multiple VPS servers? Simply configure a shared MongoDB Atlas connection string:</p>
       <ul>
-        <li><strong>Unified State:</strong> Each node logs its active state, deployments, and stats to a centralized MongoDB collection.</li>
-        <li><strong>Multi-Server Dashboard:</strong> The Command Center dashboard connects to this shared registry, showing the health and active commit of your entire VPS fleet in one single interface.</li>
+        <li><strong>Service-Scoped State:</strong> Each project is keyed by <code>(repo_url, branch, service_name)</code> and syncs <code>commit_hash</code>, <code>release_tag</code>, <code>release_hash</code>, and <code>deploy_nonce</code>. Even re-uploading a binary on the same commit or deploying one service in a monorepo wakes only the matching fleet nodes.</li>
+        <li><strong>Multi-Architecture Fleets:</strong> Because each node evaluates <code>runtime.GOOS</code> / <code>runtime.GOARCH</code> locally when fetching release assets, mixed <code>amd64</code> and <code>arm64</code> servers pull their own matching binary from the same release.</li>
+        <li><strong>Multi-Server Dashboard:</strong> The Command Center dashboard connects to this shared registry, showing the health and active commit/release of your entire VPS fleet in one interface.</li>
       </ul>
 
       <div style="display:flex;justify-content:space-between;margin-top:3rem;padding-top:2rem;border-top:1px solid var(--border);">

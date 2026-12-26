@@ -146,20 +146,67 @@ sudo ./cicd \
 ```
 
 ### Private Repository Access (PAT)
-For private git repositories, generate a fine-grained token under your [GitHub Personal Access Token Settings](https://github.com/settings/personal-access-tokens). Specify read-only permissions for the **Contents** category under Repository permissions, and enter this token as your git password during project registration.
+For private git repositories (and private GitHub Releases), generate a fine-grained token under your [GitHub Personal Access Token Settings](https://github.com/settings/personal-access-tokens). Specify read-only permissions for the **Contents** category under Repository permissions, and enter this token as your git password during project registration.
 
 ### Secure Webhooks Setup
 Register a webhook under your repository settings page:
 * **Payload URL**: `http://YOUR-SERVER-PUBLIC-IP:9641/` (ensure the trailing slash is included)
 * **Content Type**: `application/json`
 * **Secret**: The HMAC secret key configured during project setup.
-* **Events**: select push events only.
+* **Events**:
+  * For **Source Repos**: select **Just the push event**.
+  * For **Release Binary Repos**: select **Pushes** and **Releases** (or call `POST /webhook/deploy` with `{ "repo_url": "..." }` signed with `X-Hub-Signature-256`).
+
+---
+
+## Pre-Built Release Binaries (Zero Git Bloat)
+
+Keep compiled binaries out of `.git` history while still keeping `.cicd/`, `templates/`, `static/`, and configs in Git:
+
+1. Enable **Release Binary** mode in the Dashboard (or pass `--deploy-mode release` / `--release-asset` / `--binary-path`).
+2. Leave **Release Asset** blank for automatic selection (filename OS/arch matching + ELF header `Range` probe for arbitrary filenames), use `{{os}}-{{arch}}`, click **Fetch Assets** in the Dashboard, or commit `.cicd/asset`.
+3. In `.cicd/run.sh`, launch using `"$CICD_BINARY_PATH"`:
+```bash
+#!/bin/bash
+"$CICD_BINARY_PATH" > server.log 2>&1 &
+echo $! > "$CICD_PID_FILE"
+```
+4. Upload binaries via GitHub Web UI, `gh release create v1.0.1 ./dist/*`, or GitHub Actions. If you overwrite an existing `latest` tag in place, trigger a deploy via Dashboard or an HMAC-signed `POST`:
+```bash
+BODY='{"repo_url":"https://github.com/your-username/your-app"}'
+SIG="sha256=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | awk '{print $2}')"
+curl -X POST "http://YOUR-SERVER-IP:9641/webhook/deploy" \
+  -H "Content-Type: application/json" \
+  -H "X-Hub-Signature-256: $SIG" \
+  -d "$BODY"
+```
+*(Optional: add `-H "X-CICD-Timestamp: $(date +%s)"` for ±60s replay protection.)*
+
+---
+
+## Monorepo Subdirectory Support
+
+If one repo holds multiple apps (e.g. `flutter/` and `server/`):
+* Set **Monorepo Subdir** to `server` (or `--subdir server`) and optionally **Shared Paths** to `shared,proto` (`--shared-paths shared,proto`).
+* CICD uses Git cone-mode sparse checkout (`git sparse-checkout set --cone`), syncing root files + `server/` + `shared/` while excluding `flutter/` from disk.
+* `push` webhooks that only touch `flutter/` are automatically skipped; pushes touching `server/`, `shared/`, or root workspace files deploy normally.
+* Place `.cicd/run.sh` inside `server/.cicd/run.sh` (or fallback at root `.cicd/run.sh`). `run.sh` runs with working directory `codebase/server/`.
+
+---
+
+## Self-Updating CICD
+
+Update the orchestrator binary from GitHub Releases and restart systemd in one command:
+```bash
+sudo cicd update
+```
+Or check and update directly from **Infrastructure Control** in the web dashboard.
 
 ---
 
 ## Script Architecture (.cicd Folder)
 
-Add a `.cicd` folder to your project root containing three execution hooks:
+Add a `.cicd` folder to your project root (or `<subdir>/.cicd` for monorepos) containing up to three execution hooks:
 
 ### install.sh
 This script is cached automatically by the runner and only runs when its file content changes (e.g. dependency upgrades). Used to fetch runtime libraries:
@@ -170,16 +217,17 @@ npm install --production
 ```
 
 ### run.sh
-Runs on every successful commit pull to compile assets and start your native service:
+Runs on every deployment to compile assets (or run pre-built `$CICD_BINARY_PATH`) and start your native service:
 ```bash
 #!/bin/bash
 # Compile and trigger native execution
 npm run build
-pm2 restart my-app || pm2 start dist/main.js --name my-app
+pm2 restart "$CICD_SERVICE_NAME" || pm2 start dist/main.js --name "$CICD_SERVICE_NAME"
+pm2 pid "$CICD_SERVICE_NAME" > "$CICD_PID_FILE"
 ```
 
 ### health.sh
-Runs every 30 seconds to verify deployment health. If this script exits with a non-zero status code, CICD automatically rolls back your environment to the last stable commit:
+Runs after a 15-second stabilization delay (and every 30 seconds for Tier 4 external daemons). If it exits non-zero, CICD automatically rolls back both the Git commit and matching release binary:
 ```bash
 #!/bin/bash
 # Ping the app port
@@ -188,15 +236,23 @@ curl -f http://localhost:3000/health || exit 1
 
 ---
 
+## Common Gotchas
+* **Putting `npm run build` in `install.sh`:** `install.sh` is hash-cached and skipped if unmodified—put builds in `run.sh`.
+* **Overwriting `latest` tag in GitHub UI:** Editing assets on an already-published release does not fire `release.published`. Use a new tag (`gh release create v1.0.2 ...`) or trigger `POST /webhook/deploy` with `{ "repo_url": "..." }`.
+* **Creating a release before CI uploads binaries:** Use Draft → Upload → Publish in CI, or send the signed `POST /webhook/deploy` after upload completes.
+* **Multiple same-arch binaries in one release:** If a release has both `api` and `worker` for `linux/amd64`, ELF auto-detection refuses to guess—pick the exact asset in the Dashboard or `.cicd/asset`.
+
+---
+
 ## Documentation Index
 
-The complete user documentation is hosted at [https://cicd.rf.gd](https://cicd.rf.gd):
+The complete user documentation is hosted at [https://cicd.rf.gd](https://cicd.rf.gd) (and in [`docs/`](docs/docs.html)):
 
-* [Quick Start Guide](https://cicd.rf.gd/quickstart.html): Network port setup, service registrations, and daemon checks.
-* [The .cicd Folder Guide](https://cicd.rf.gd/cicd-folder.html): Deployment templates for Node.js, PM2, Python Flask, Go services, React SPA, and Docker Compose.
-* [Architecture Deep Dive](https://cicd.rf.gd/architecture.html): Privilege switching, SQLite database tables, and fleet sync configurations.
-* [CLI Reference](https://cicd.rf.gd/cli-reference.html): Daemon signals and management commands.
-* [Troubleshooting Hub](https://cicd.rf.gd/troubleshooting.html): Resolving UFW rules, permission errors, and systemd issues.
+* [Quick Start Guide](docs/quickstart.html): Network port setup, webhooks, release binaries, monorepos, and daemon checks.
+* [The .cicd Folder Guide](docs/cicd-folder.html): Templates, pre-built binary hooks, environment variables, and common mistakes.
+* [Architecture Deep Dive](docs/architecture.html): Privilege sandboxing, release caching, sparse checkout, and fleet sync.
+* [CLI Reference](docs/cli-reference.html): Daemon signals, `cicd update`, and all configuration flags.
+* [Troubleshooting Hub](docs/troubleshooting.html): Resolving webhooks, ELF detection, permissions, WSL, and systemd issues.
 
 ---
 
