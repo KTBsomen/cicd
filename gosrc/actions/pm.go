@@ -140,6 +140,9 @@ func StartAppProcess(cfg *parser.Config) error {
 		"CICD_PID_FILE="+pidPath,
 		"CICD_SERVICE_NAME="+cfg.ServiceName,
 		"CICD_SERVICE_DIR="+cfg.ServiceDir,
+		"CICD_BINARY_PATH="+cfg.BinaryFullPath,
+		"CICD_RELEASE_TAG="+cfg.ReleaseTag,
+		"CICD_RELEASE_HASH="+cfg.ReleaseHash,
 	)
 
 	// 4. Platform-specific Process Group Isolation & Privilege Drop

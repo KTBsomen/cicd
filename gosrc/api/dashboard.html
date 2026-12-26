@@ -635,10 +635,22 @@
                                                 x-text="p.ports && p.ports.length ? p.ports.join(', ') : '---'"></p>
                                         </div>
                                     </div>
-                                    <div class="bg-zinc-900/40 rounded-xl px-3 py-2 mb-6" x-show="p.last_commit_hash">
-                                        <p class="text-[9px] font-black text-zinc-600 uppercase mb-1">Last Commit</p>
-                                        <p class="text-[10px] font-mono text-cyan-400 truncate"
-                                            x-text="'#' + (p.last_commit_hash || '').substring(0, 8)"></p>
+                                    <div class="bg-zinc-900/40 rounded-xl px-3 py-2 mb-6" x-show="p.last_commit_hash || p.last_release_hash">
+                                        <div class="flex items-center justify-between gap-2 mb-1">
+                                            <p class="text-[9px] font-black text-zinc-600 uppercase"
+                                                x-text="p.deploy_mode === 'release' ? 'Last Commit & Release' : 'Last Commit'"></p>
+                                            <span x-show="p.deploy_mode === 'release'"
+                                                class="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 text-[8px] font-black uppercase tracking-wider">
+                                                Release Binary
+                                            </span>
+                                        </div>
+                                        <div class="flex items-center gap-2 flex-wrap">
+                                            <span x-show="p.last_commit_hash" class="text-[10px] font-mono text-cyan-400 truncate"
+                                                x-text="'#' + (p.last_commit_hash || '').substring(0, 8)"></span>
+                                            <span x-show="p.last_release_tag || p.last_release_hash"
+                                                class="text-[10px] font-mono text-purple-300 truncate"
+                                                x-text="(p.last_release_tag || 'release') + (p.last_release_hash ? ' • rel:' + p.last_release_hash.substring(0, 8) : '')"></span>
+                                        </div>
                                         <p class="text-[10px] text-zinc-500 truncate mt-0.5"
                                             x-text="p.last_commit_msg || ''"></p>
                                     </div>
@@ -977,9 +989,12 @@
                                 <div :class="h.status === 'current' ? 'bg-emerald-500 glow-cyan' : h.status === 'rolled_back' ? 'bg-rose-500 glow-rose' : 'bg-zinc-800'"
                                     class="w-3 h-3 rounded-full"></div>
                                 <div>
-                                    <div class="flex items-center gap-3 mb-1">
+                                    <div class="flex items-center gap-3 mb-1 flex-wrap">
                                         <span class="font-mono text-cyan-400 font-bold"
-                                            x-text="h.commit_hash.substring(0, 8)"></span>
+                                            x-text="h.commit_hash ? h.commit_hash.substring(0, 8) : '--------'"></span>
+                                        <span x-show="h.release_tag || h.release_hash"
+                                            class="font-mono text-[11px] px-2 py-0.5 rounded-lg bg-purple-500/15 text-purple-300 border border-purple-500/30"
+                                            x-text="(h.release_tag || 'release') + (h.release_hash ? ' #' + h.release_hash.substring(0, 8) : '')"></span>
                                         <span :class="h.status === 'current' ? 'text-emerald-400' : 'text-zinc-500'"
                                             class="text-[9px] font-black uppercase tracking-[0.2em]"
                                             x-text="h.status"></span>
@@ -990,7 +1005,7 @@
                                         x-text="formatDate(h.started_at) + ' • ' + h.triggered_by"></p>
                                 </div>
                             </div>
-                            <button @click="rollbackTo(h.commit_hash)" :disabled="h.status === 'current' || loading"
+                            <button @click="rollbackTo(h.commit_hash, h.release_tag, h.release_hash)" :disabled="h.status === 'current' || loading"
                                 class="bg-white/5 hover:bg-white/10 text-white px-6 py-3 rounded-2xl text-xs font-black uppercase tracking-widest disabled:opacity-30 transition-all">
                                 Rollback
                             </button>
@@ -1163,6 +1178,30 @@
                                         </svg>
                                     </button>
                                 </div>
+                                <div class="col-span-2 space-y-4 pt-4 border-t border-white/5">
+                                    <div class="flex items-center justify-between gap-4 bg-zinc-900/50 border border-white/10 rounded-2xl p-4">
+                                        <div>
+                                            <p class="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Orchestrator Binary</p>
+                                            <p class="text-xs font-mono text-zinc-200 mt-1">
+                                                Current: <span class="text-cyan-400 font-bold" x-text="systemUpdate.version || 'dev'"></span>
+                                                <template x-if="systemUpdate.latest">
+                                                    <span class="text-zinc-500 ml-2">Latest: <span class="text-emerald-400 font-bold" x-text="systemUpdate.latest"></span></span>
+                                                </template>
+                                            </p>
+                                            <p x-show="systemUpdate.error" class="text-[10px] text-rose-400 mt-1 font-mono" x-text="systemUpdate.error"></p>
+                                        </div>
+                                        <div class="flex gap-2">
+                                            <button type="button" @click="checkSystemVersion(true)" :disabled="systemUpdate.checking || systemUpdate.updating"
+                                                class="px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10px] font-black uppercase tracking-wider disabled:opacity-40 transition">
+                                                <span x-text="systemUpdate.checking ? 'Checking...' : 'Check Update'"></span>
+                                            </button>
+                                            <button type="button" @click="runSelfUpdate()" :disabled="systemUpdate.updating"
+                                                class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-black text-[10px] font-black uppercase tracking-wider disabled:opacity-40 transition">
+                                                <span x-text="systemUpdate.updating ? 'Updating...' : 'Update & Restart'"></span>
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
                             </div>
                         </div>
                     </section>
@@ -1254,6 +1293,54 @@
                                                 d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l18 18" />
                                         </svg>
                                     </button>
+                                </div>
+                                <div class="col-span-2 space-y-4 pt-2 border-t border-white/5">
+                                    <div class="flex items-center justify-between gap-3">
+                                        <span class="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Deploy Mode</span>
+                                        <div class="flex gap-2">
+                                            <button type="button" @click="newProject.deploy_mode = 'source'"
+                                                :class="newProject.deploy_mode !== 'release' ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'bg-zinc-900 text-zinc-500 border-zinc-800'"
+                                                class="px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-wider transition">
+                                                Source Code (Git)
+                                            </button>
+                                            <button type="button" @click="newProject.deploy_mode = 'release'"
+                                                :class="newProject.deploy_mode === 'release' ? 'bg-purple-500/20 text-purple-300 border-purple-500/40' : 'bg-zinc-900 text-zinc-500 border-zinc-800'"
+                                                class="px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-wider transition">
+                                                Release Binary
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div x-show="newProject.deploy_mode === 'release'" x-transition class="space-y-4 bg-zinc-900/40 border border-purple-500/20 rounded-2xl p-4">
+                                        <div class="flex items-center gap-2">
+                                            <div class="relative flex-1">
+                                                <label class="absolute -top-2 left-3 bg-zinc-950 px-2 text-[9px] font-black text-zinc-500 uppercase tracking-widest z-10">Release Asset (Blank = Auto + ELF)</label>
+                                                <input x-model="newProject.release_asset" type="text" placeholder="Auto-detect or e.g. app-{{os}}-{{arch}}"
+                                                    class="w-full bg-transparent border border-zinc-800 rounded-xl p-3 text-xs outline-none focus:ring-2 focus:ring-purple-500/50 font-mono">
+                                            </div>
+                                            <button type="button" @click="fetchReleaseAssets('create')" :disabled="!newProject.repo_url || releaseAssetPicker.loading"
+                                                class="px-4 py-3 rounded-xl bg-purple-600/80 hover:bg-purple-500 text-white text-[10px] font-black uppercase tracking-wider disabled:opacity-40 transition">
+                                                <span x-text="releaseAssetPicker.loading ? 'Fetching...' : 'Fetch Assets'"></span>
+                                            </button>
+                                        </div>
+                                        <p x-show="releaseAssetPicker.error" class="text-[10px] text-rose-400 font-mono" x-text="releaseAssetPicker.error"></p>
+                                        <div x-show="releaseAssetPicker.assets.length > 0" class="space-y-2">
+                                            <p class="text-[9px] font-black text-zinc-500 uppercase tracking-widest"
+                                                x-text="'Latest Release (' + releaseAssetPicker.tag + ') — Click to select:'"></p>
+                                            <div class="flex flex-wrap gap-1.5">
+                                                <template x-for="a in releaseAssetPicker.assets" :key="a.id">
+                                                    <button type="button" @click="newProject.release_asset = a.name"
+                                                        :class="newProject.release_asset === a.name ? 'bg-purple-500 text-white border-purple-400' : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-purple-500/50'"
+                                                        class="px-2.5 py-1 rounded-lg border text-[10px] font-mono transition"
+                                                        x-text="a.name"></button>
+                                                </template>
+                                            </div>
+                                        </div>
+                                        <div class="relative">
+                                            <label class="absolute -top-2 left-3 bg-zinc-950 px-2 text-[9px] font-black text-zinc-500 uppercase tracking-widest z-10">Place Binary At (Optional, relative to codebase/)</label>
+                                            <input x-model="newProject.binary_path" type="text" placeholder="Default: codebase/<asset> (or e.g. target/release/app)"
+                                                class="w-full bg-transparent border border-zinc-800 rounded-xl p-3 text-xs outline-none focus:ring-2 focus:ring-purple-500/50 font-mono">
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -1403,6 +1490,54 @@
                                         PAT / Token</label>
                                     <input x-model="editProjectData.git_password" type="password" placeholder="••••••••"
                                         class="w-full bg-transparent border border-zinc-800 rounded-2xl p-4 text-sm outline-none focus:ring-2 focus:ring-cyan-500/50 transition-all font-mono">
+                                </div>
+                                <div class="col-span-2 space-y-4 pt-2 border-t border-white/5">
+                                    <div class="flex items-center justify-between gap-3">
+                                        <span class="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Deploy Mode</span>
+                                        <div class="flex gap-2">
+                                            <button type="button" @click="editProjectData.deploy_mode = 'source'"
+                                                :class="editProjectData.deploy_mode !== 'release' ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'bg-zinc-900 text-zinc-500 border-zinc-800'"
+                                                class="px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-wider transition">
+                                                Source Code (Git)
+                                            </button>
+                                            <button type="button" @click="editProjectData.deploy_mode = 'release'"
+                                                :class="editProjectData.deploy_mode === 'release' ? 'bg-purple-500/20 text-purple-300 border-purple-500/40' : 'bg-zinc-900 text-zinc-500 border-zinc-800'"
+                                                class="px-3 py-1.5 rounded-xl border text-[10px] font-black uppercase tracking-wider transition">
+                                                Release Binary
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div x-show="editProjectData.deploy_mode === 'release'" x-transition class="space-y-4 bg-zinc-900/40 border border-purple-500/20 rounded-2xl p-4">
+                                        <div class="flex items-center gap-2">
+                                            <div class="relative flex-1">
+                                                <label class="absolute -top-2 left-3 bg-zinc-950 px-2 text-[9px] font-black text-zinc-500 uppercase tracking-widest z-10">Release Asset (Blank = Auto + ELF)</label>
+                                                <input x-model="editProjectData.release_asset" type="text" placeholder="Auto-detect or e.g. app-{{os}}-{{arch}}"
+                                                    class="w-full bg-transparent border border-zinc-800 rounded-xl p-3 text-xs outline-none focus:ring-2 focus:ring-purple-500/50 font-mono">
+                                            </div>
+                                            <button type="button" @click="fetchReleaseAssets('edit')" :disabled="!editProjectData.repo_url || releaseAssetPicker.loading"
+                                                class="px-4 py-3 rounded-xl bg-purple-600/80 hover:bg-purple-500 text-white text-[10px] font-black uppercase tracking-wider disabled:opacity-40 transition">
+                                                <span x-text="releaseAssetPicker.loading ? 'Fetching...' : 'Fetch Assets'"></span>
+                                            </button>
+                                        </div>
+                                        <p x-show="releaseAssetPicker.error" class="text-[10px] text-rose-400 font-mono" x-text="releaseAssetPicker.error"></p>
+                                        <div x-show="releaseAssetPicker.assets.length > 0" class="space-y-2">
+                                            <p class="text-[9px] font-black text-zinc-500 uppercase tracking-widest"
+                                                x-text="'Latest Release (' + releaseAssetPicker.tag + ') — Click to select:'"></p>
+                                            <div class="flex flex-wrap gap-1.5">
+                                                <template x-for="a in releaseAssetPicker.assets" :key="a.id">
+                                                    <button type="button" @click="editProjectData.release_asset = a.name"
+                                                        :class="editProjectData.release_asset === a.name ? 'bg-purple-500 text-white border-purple-400' : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-purple-500/50'"
+                                                        class="px-2.5 py-1 rounded-lg border text-[10px] font-mono transition"
+                                                        x-text="a.name"></button>
+                                                </template>
+                                            </div>
+                                        </div>
+                                        <div class="relative">
+                                            <label class="absolute -top-2 left-3 bg-zinc-950 px-2 text-[9px] font-black text-zinc-500 uppercase tracking-widest z-10">Place Binary At (Optional, relative to codebase/)</label>
+                                            <input x-model="editProjectData.binary_path" type="text" placeholder="Default: codebase/<asset> (or e.g. target/release/app)"
+                                                class="w-full bg-transparent border border-zinc-800 rounded-xl p-3 text-xs outline-none focus:ring-2 focus:ring-purple-500/50 font-mono">
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -1591,7 +1726,24 @@
                     webhook_secret: '',
                     webhook_port: 0,
                     sudo_pass: '',
-                    public_ip: ''
+                    public_ip: '',
+                    deploy_mode: 'source',
+                    release_asset: '',
+                    binary_path: ''
+                },
+                releaseAssetPicker: {
+                    loading: false,
+                    tag: '',
+                    assets: [],
+                    error: ''
+                },
+                systemUpdate: {
+                    version: 'dev',
+                    latest: '',
+                    updateAvailable: false,
+                    checking: false,
+                    updating: false,
+                    error: ''
                 },
                 showEditModal: false,
                 editProjectData: {
@@ -1607,7 +1759,10 @@
                     public_ip: '',
                     sudo_pass: '',
                     webhook_secret: '',
-                    mongodb_uri: ''
+                    mongodb_uri: '',
+                    deploy_mode: 'source',
+                    release_asset: '',
+                    binary_path: ''
                 },
                 settings: {
                     mongodb_uri: '',
@@ -1764,6 +1919,7 @@
                         const data = await res.json();
                         this.settings = data;
                         if (!ip) this.gatewaySettings = { ...data };
+                        this.checkSystemVersion(false);
                     } catch (e) {
                         if (ip) this.notify(`Target node ${ip}:${port} is unreachable. Check firewall/port.`, 'error');
                     }
@@ -1913,10 +2069,48 @@
                         // Reset form
                         this.newProject.repo_url = '';
                         this.newProject.service_name = '';
+                        this.newProject.deploy_mode = 'source';
+                        this.newProject.release_asset = '';
+                        this.newProject.binary_path = '';
+                        this.releaseAssetPicker = { loading: false, tag: '', assets: [], error: '' };
                     } catch (e) { }
                 },
 
+                async fetchReleaseAssets(mode) {
+                    const target = mode === 'edit' ? this.editProjectData : this.newProject;
+                    if (!target.repo_url) return;
+                    this.releaseAssetPicker = { loading: true, tag: '', assets: [], error: '' };
+                    const port = this.settings.webhook_port || 9641;
+                    const baseUrl = `http://${this.selectedIP}:${port}`;
+                    try {
+                        const res = await this.apiCall(`${baseUrl}/api/projects/release-assets`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                project_id: mode === 'edit' ? parseInt(target.id) || 0 : 0,
+                                repo_url: target.repo_url,
+                                git_password: target.git_password || ''
+                            })
+                        });
+                        const data = await res.json();
+                        this.releaseAssetPicker = {
+                            loading: false,
+                            tag: data.tag_name || 'latest',
+                            assets: data.assets || [],
+                            error: (data.assets && data.assets.length === 0) ? 'Release has no uploaded assets.' : ''
+                        };
+                    } catch (e) {
+                        this.releaseAssetPicker = {
+                            loading: false,
+                            tag: '',
+                            assets: [],
+                            error: e?.message || 'Failed to fetch release assets.'
+                        };
+                    }
+                },
+
                 openEditModal(p) {
+                    this.releaseAssetPicker = { loading: false, tag: '', assets: [], error: '' };
                     this.editProjectData = {
                         id: p.id,
                         repo_url: p.repo_url,
@@ -1930,7 +2124,10 @@
                         public_ip: p.public_ip,
                         sudo_pass: p.sudo_pass || '',
                         webhook_secret: p.webhook_secret || '',
-                        mongodb_uri: p.mongodb_uri || ''
+                        mongodb_uri: p.mongodb_uri || '',
+                        deploy_mode: p.deploy_mode || 'source',
+                        release_asset: p.release_asset || '',
+                        binary_path: p.binary_path || ''
                     };
                     this.showEditModal = true;
                 },
@@ -1993,12 +2190,12 @@
                 },
 
                 async deleteProject(p) {
-                    if (!confirm(`DELETE ${p.service_name} PERMANENTLY?`)) return;
+                    if (!confirm(`DELETE ${p.service_name} PERMANENTLY? This will stop the app and delete all files in ${p.service_dir}.`)) return;
                     const port = this.settings.webhook_port || 9641;
                     const baseUrl = `http://${this.selectedIP}:${port}`;
                     try {
                         await this.apiCall(`${baseUrl}/api/projects/${p.id}`, { method: 'DELETE' });
-                        this.notify(`${p.service_name} deleted from this node.`);
+                        this.notify(`${p.service_name} and its files deleted.`);
                         this.refreshData();
                     } catch (e) { }
                 },
@@ -2041,15 +2238,19 @@
                     } catch (e) { }
                 },
 
-                async rollbackTo(hash) {
-                    if (!hash || !confirm(`Rollback ${this.historyProject.service_name} to ${hash.substring(0, 8)}?`)) return;
+                async rollbackTo(hash, releaseTag = '', releaseHash = '') {
+                    if (!hash || !confirm(`Rollback ${this.historyProject.service_name} to ${hash.substring(0, 8)}${releaseTag ? ' (' + releaseTag + ')' : ''}?`)) return;
                     const port = this.settings.webhook_port || 9641;
                     const baseUrl = `http://${this.selectedIP}:${port}`;
                     try {
                         await this.apiCall(`${baseUrl}/api/projects/${this.historyProject.id}/rollback`, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ commit_hash: hash })
+                            body: JSON.stringify({
+                                commit_hash: hash,
+                                release_tag: releaseTag || '',
+                                release_hash: releaseHash || ''
+                            })
                         });
                         this.notify("Rollback initiated");
                         this.showHistoryModal = false;
@@ -2057,6 +2258,51 @@
                 },
 
                 // SETTINGS
+                async checkSystemVersion(checkRemote = false) {
+                    this.systemUpdate.checking = checkRemote;
+                    this.systemUpdate.error = '';
+                    const basePort = this.gatewaySettings ? this.gatewaySettings.webhook_port : 9641;
+                    const port = this.selectedIP ? basePort : (this.settings.webhook_port || 9641);
+                    const baseUrl = this.selectedIP ? `http://${this.selectedIP}:${port}` : '';
+                    try {
+                        const res = await this.apiCall(`${baseUrl}/api/system/version${checkRemote ? '?check=1' : ''}`);
+                        const data = await res.json();
+                        this.systemUpdate.version = data.version || 'dev';
+                        if (data.latest_version) this.systemUpdate.latest = data.latest_version;
+                        if (typeof data.update_available === 'boolean') this.systemUpdate.updateAvailable = data.update_available;
+                        if (data.check_error) this.systemUpdate.error = data.check_error;
+                    } catch (e) {
+                        if (checkRemote) this.systemUpdate.error = e?.message || 'Failed to check version';
+                    } finally {
+                        this.systemUpdate.checking = false;
+                    }
+                },
+
+                async runSelfUpdate() {
+                    if (!confirm("Download latest CICD binary from GitHub Releases and restart the orchestrator?")) return;
+                    this.systemUpdate.updating = true;
+                    this.systemUpdate.error = '';
+                    const basePort = this.gatewaySettings ? this.gatewaySettings.webhook_port : 9641;
+                    const port = this.selectedIP ? basePort : (this.settings.webhook_port || 9641);
+                    const baseUrl = this.selectedIP ? `http://${this.selectedIP}:${port}` : '';
+                    try {
+                        const res = await this.apiCall(`${baseUrl}/api/system/update`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({})
+                        });
+                        const data = await res.json();
+                        this.notify(data.message || 'Update complete');
+                        if (data.updated) {
+                            setTimeout(() => location.reload(), 5000);
+                        }
+                    } catch (e) {
+                        this.systemUpdate.error = e?.message || 'Self-update failed';
+                    } finally {
+                        this.systemUpdate.updating = false;
+                    }
+                },
+
                 async updateSettings() {
                     if (!confirm("Save and restart the orchestrator engine?")) return;
                     try {

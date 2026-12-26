@@ -124,6 +124,12 @@ func RegisterToMongo(cfg *parser.Config) error {
 }
 
 func UpdateCommitHash(cfg *parser.Config, commitHash string) error {
+	return UpdateFleetDeployment(cfg, commitHash, cfg.ReleaseTag, cfg.ReleaseHash)
+}
+
+// UpdateFleetDeployment syncs commit_hash, release_tag, and release_hash to MongoDB
+// so all fleet nodes wake up on either code commits or release binary updates.
+func UpdateFleetDeployment(cfg *parser.Config, commitHash, releaseTag, releaseHash string) error {
 	if cfg.MongoDBURI == "" {
 		return nil
 	}
@@ -142,14 +148,20 @@ func UpdateCommitHash(cfg *parser.Config, commitHash string) error {
 		"repo_url": cfg.RepoURL,
 		"branch":   cfg.Branch,
 	}
+	setFields := bson.M{
+		"commit_hash":  commitHash,
+		"release_tag":  releaseTag,
+		"release_hash": releaseHash,
+		"deploy_nonce": time.Now().UnixNano(),
+		"updated_at":   time.Now(),
+	}
 	update := bson.M{
-		"$set": bson.M{
-			"commit_hash": commitHash,
-			"updated_at":  time.Now(),
-		},
-		"$addToSet": bson.M{
+		"$set": setFields,
+	}
+	if commitHash != "" {
+		update["$addToSet"] = bson.M{
 			"commit_hashes": commitHash,
-		},
+		}
 	}
 	opts := options.Update().SetUpsert(true)
 	_, err = collection.UpdateOne(ctx, filter, update, opts)
@@ -157,7 +169,7 @@ func UpdateCommitHash(cfg *parser.Config, commitHash string) error {
 		logger.Error("Failed to update MongoDB record: "+err.Error(), cfg)
 		return err
 	}
-	logger.Info("☁️  Commit hash synced to MongoDB", cfg)
+	logger.Info("☁️  Deployment state synced to MongoDB", cfg)
 	return nil
 }
 
@@ -203,16 +215,17 @@ func startWatchLoop(cfg *parser.Config, callback func(*parser.Config)) error {
 		pipeline = mongo.Pipeline{
 			{{Key: "$match", Value: bson.M{
 				"fullDocument.repo_url": bson.M{"$in": localRepoURLs},
-				// Only fire on updates that actually change the commit_hash field.
-				// This prevents deploys from status/timestamp/ip writes.
+				// Fire on commit_hash or release_hash changes (ignores status/timestamp/ip writes).
 				"$or": bson.A{
 					bson.M{"operationType": "update", "updateDescription.updatedFields.commit_hash": bson.M{"$exists": true}},
+					bson.M{"operationType": "update", "updateDescription.updatedFields.release_hash": bson.M{"$exists": true}},
+					bson.M{"operationType": "update", "updateDescription.updatedFields.deploy_nonce": bson.M{"$exists": true}},
 					bson.M{"operationType": "replace"},
 					bson.M{"operationType": "insert"},
 				},
 			}}},
 		}
-		logger.Info(fmt.Sprintf("📡 Change stream filtering for %d local repo(s), commit_hash changes only", len(localRepoURLs)), cfg)
+		logger.Info(fmt.Sprintf("📡 Change stream filtering for %d local repo(s), commit/release changes", len(localRepoURLs)), cfg)
 	} else {
 		// No projects registered yet — watch everything so the first push still works
 		pipeline = mongo.Pipeline{}
@@ -243,16 +256,19 @@ func startWatchLoop(cfg *parser.Config, callback func(*parser.Config)) error {
 			continue
 		}
 
-		// Extract the new commit_hash for deduplication
+		// Extract commit_hash, release_tag, release_hash, and deploy_nonce for deduplication & target state
 		commitHash, _ := fullDoc["commit_hash"].(string)
+		releaseTag, _ := fullDoc["release_tag"].(string)
+		releaseHash, _ := fullDoc["release_hash"].(string)
+		deployNonce := fmt.Sprintf("%v", fullDoc["deploy_nonce"])
 
-		// Dedup guard: skip if we processed this exact repo+hash recently
-		if commitHash != "" {
-			dedupKey := dedupHash(repoURL + ":" + commitHash)
+		// Dedup guard: skip if we processed this exact event recently
+		if commitHash != "" || releaseHash != "" || deployNonce != "<nil>" {
+			dedupKey := dedupHash(repoURL + ":" + commitHash + ":" + releaseHash + ":" + deployNonce)
 			if lastTime, loaded := recentDeploys.Load(dedupKey); loaded {
 				if time.Since(lastTime.(time.Time)) < 60*time.Second {
-					logger.Info(fmt.Sprintf("📡 Change stream: skipping duplicate event for %s (commit %s, processed %.0fs ago)",
-						repoURL, commitHash[:8], time.Since(lastTime.(time.Time)).Seconds()), cfg)
+					logger.Info(fmt.Sprintf("📡 Change stream: skipping duplicate event for %s (processed %.0fs ago)",
+						repoURL, time.Since(lastTime.(time.Time)).Seconds()), cfg)
 					continue
 				}
 			}
@@ -270,6 +286,15 @@ func startWatchLoop(cfg *parser.Config, callback func(*parser.Config)) error {
 			if err != nil {
 				logger.Error("Change stream: failed to build config for "+project.ServiceName+": "+err.Error(), cfg)
 				continue
+			}
+			if commitHash != "" {
+				appCfg.TargetCommit = commitHash
+			}
+			if releaseTag != "" {
+				appCfg.ReleaseTag = releaseTag
+			}
+			if releaseHash != "" {
+				appCfg.ReleaseHash = releaseHash
 			}
 			logger.Info("🔔 Remote trigger → deploying: "+appCfg.ServiceName, appCfg)
 			callback(appCfg)
@@ -322,9 +347,12 @@ func DeleteProjectFromMongo(cfg *parser.Config) ([]string, error) {
 
 	collection := client.Database("cicd").Collection("projects")
 	_, err = collection.DeleteOne(ctx, bson.M{
-		"repo_url":    cfg.RepoURL,
-		"branch":      cfg.Branch,
-		"serviceName": cfg.ServiceName,
+		"repo_url": cfg.RepoURL,
+		"branch":   cfg.Branch,
+		"$or": bson.A{
+			bson.M{"service_name": cfg.ServiceName},
+			bson.M{"serviceName": cfg.ServiceName},
+		},
 	})
 	if err != nil {
 		logger.Error("Failed to delete project from MongoDB: "+err.Error(), cfg)

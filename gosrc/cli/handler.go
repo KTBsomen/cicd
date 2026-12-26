@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"gosrc/actions"
 	"gosrc/database"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -94,6 +96,66 @@ func HandleCommands(cfg *parser.Config) {
 	case "info":
 		handleInfo(cfg)
 		os.Exit(0)
+
+	case "update", "upgrade":
+		handleSelfUpdate()
+		os.Exit(0)
+	}
+}
+
+func handleSelfUpdate() {
+	var tag, repo string
+	var force bool
+
+	for i := 2; i < len(os.Args); i++ {
+		arg := os.Args[i]
+		switch {
+		case arg == "--force" || arg == "-f":
+			force = true
+		case arg == "--tag" && i+1 < len(os.Args):
+			tag = os.Args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--tag="):
+			tag = strings.TrimPrefix(arg, "--tag=")
+		case arg == "--repo" && i+1 < len(os.Args):
+			repo = os.Args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--repo="):
+			repo = strings.TrimPrefix(arg, "--repo=")
+		}
+	}
+
+	fmt.Printf("🔍 Checking for updates (current: %s)...\n", parser.AppVersion)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	res, err := actions.SelfUpdate(ctx, actions.SelfUpdateOptions{
+		RepoURL:        repo,
+		TargetTag:      tag,
+		CurrentVersion: parser.AppVersion,
+		Force:          force,
+	})
+	if err != nil {
+		fmt.Printf("❌ Update failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	if !res.Updated {
+		fmt.Printf("✅ Already on latest version (%s).\n", res.NewVersion)
+		return
+	}
+
+	fmt.Printf("✅ Updated binary at %s (%s → %s, asset: %s)\n", res.BinaryPath, res.OldVersion, res.NewVersion, res.AssetName)
+
+	if runtime.GOOS == "linux" {
+		if err := exec.Command("systemctl", "is-active", "--quiet", "cicd").Run(); err == nil {
+			fmt.Println("🔄 Restarting systemd service 'cicd'...")
+			if err := exec.Command("systemctl", "restart", "cicd").Run(); err != nil {
+				fmt.Printf("⚠️  Failed to restart cicd service: %v (run: sudo systemctl restart cicd)\n", err)
+				return
+			}
+			fmt.Println("🚀 Service restarted on the new version!")
+		}
 	}
 }
 
@@ -208,7 +270,7 @@ func handleHistory(cfg *parser.Config) {
 
 	t := table.NewWriter()
 	t.SetOutputMirror(os.Stdout)
-	t.AppendHeader(table.Row{"#", "Commit", "Message", "Status", "Triggered", "Time"})
+	t.AppendHeader(table.Row{"#", "Commit", "Release", "Message", "Status", "Triggered", "Time"})
 
 	for _, e := range entries {
 		statusColor := text.FgHiBlack
@@ -222,6 +284,20 @@ func handleHistory(cfg *parser.Config) {
 		if len(hash) > 8 {
 			hash = hash[:8]
 		}
+		relInfo := "-"
+		if e.ReleaseTag != "" || e.ReleaseHash != "" {
+			relShort := e.ReleaseHash
+			if len(relShort) > 8 {
+				relShort = relShort[:8]
+			}
+			if e.ReleaseTag != "" && relShort != "" {
+				relInfo = fmt.Sprintf("%s (%s)", e.ReleaseTag, relShort)
+			} else if e.ReleaseTag != "" {
+				relInfo = e.ReleaseTag
+			} else {
+				relInfo = relShort
+			}
+		}
 		msg := e.CommitMsg
 		if len(msg) > 40 {
 			msg = msg[:40] + "..."
@@ -229,6 +305,7 @@ func handleHistory(cfg *parser.Config) {
 		t.AppendRow(table.Row{
 			e.ID,
 			hash,
+			relInfo,
 			msg,
 			statusColor.Sprint(strings.ToUpper(e.Status)),
 			e.TriggeredBy,
@@ -556,6 +633,7 @@ func handleHelp() {
 		{text.FgHiYellow.Sprint("rollback"), "cicd rollback <service> <hash>", "Roll back a service to a previous deployment commit"},
 		{text.FgHiYellow.Sprint("reinstall"), "cicd reinstall <service>", "Force full clean reinstall of a service dependency tree"},
 		{text.FgHiYellow.Sprint("doctor"), "cicd doctor", "Run diagnostic health checks on ports, SQLite, and SMTP"},
+		{text.FgHiYellow.Sprint("update"), "cicd update [--tag vX] [--force]", "Self-update cicd binary from GitHub Releases and restart"},
 		{text.FgHiYellow.Sprint("uninstall"), "cicd uninstall", "Stop, disable, and clean up the orchestrator daemon"},
 		{text.FgHiYellow.Sprint("version"), "cicd version", "Print orchestrator release version, commit, and build time"},
 		{text.FgHiYellow.Sprint("--help"), "cicd --help", "Show other project specific help command list"},

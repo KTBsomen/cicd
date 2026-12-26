@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	_ "embed"
@@ -11,6 +12,7 @@ import (
 	"gosrc/deploypath"
 	"gosrc/logger"
 	"gosrc/parser"
+	"math"
 	"math/rand"
 	"net"
 	"os"
@@ -33,7 +35,6 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/gofiber/fiber/v3/middleware/limiter"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/ktbsomen/jsjson"
 	gnet "github.com/shirou/gopsutil/v4/net"
 	"github.com/shirou/gopsutil/v4/process"
 	"github.com/valyala/fasthttp"
@@ -78,73 +79,12 @@ func StartUnifiedServer(cfg *parser.Config) {
 		return c.Send([]byte("CICD Unified Gateway is LIVE!\n\nAccess the Dashboard at: <a href='/dashboard'>/dashboard</a>"))
 	})
 
-	// --- 1. WEBHOOK ROUTE ---
+	// --- 1. WEBHOOK ROUTES ---
 	app.Post("/", func(c fiber.Ctx) error {
-		if c.Get("X-Github-Event") == "ping" {
-			return c.SendString("Pong")
-		}
-		// cfg.WebhookSecret is correctly loaded from DB via LoadGlobalSettings at startup
-		if err := verifySignature(c, cfg.WebhookSecret); err != nil {
-			logger.Warn("Unauthorized webhook: "+err.Error(), cfg)
-			actions.Notify(cfg, "🛡️ Security: Unauthorized Webhook", fmt.Sprintf("A webhook hit from %s was rejected: %v", c.IP(), err))
-			return c.Status(401).SendString(err.Error())
-		}
-
-		// Step 1: Extract repo URL from payload to identify which project this is for
-		data, err := parseWebhookPayload(c)
-		if err != nil {
-			return c.Status(200).SendString(err.Error())
-		}
-
-		// Step 2: Look up the project from the DB by repo URL
-		// cfg has no RepoURL — projects are registered dynamically via dashboard/CLI
-		dbProject, err := database.GetProjectByRepoURL(data.Repo)
-		if err != nil || dbProject == nil {
-			logger.Warn(fmt.Sprintf("Webhook for unknown repo: %s", data.Repo), cfg)
-			return c.Status(200).SendString("repo not registered")
-		}
-
-		// Step 3: Validate branch against this specific project's configured branch
-		if data.Branch != "refs/heads/"+dbProject.Branch {
-			logger.Info(fmt.Sprintf("Branch skip for %s: got %s, watching refs/heads/%s", dbProject.ServiceName, data.Branch, dbProject.Branch), cfg)
-			return c.Status(200).SendString("branch mismatch")
-		}
-
-		if data.Hash == "" {
-			return c.Status(200).SendString("no commit hash")
-		}
-
-		// Step 4: Build project-specific config from DB row.
-		// Global settings (SMTP, NotifyURL, DeployTimeout, etc.) are now
-		// automatically merged inside ToConfig() via loadGlobalInto().
-		projectCfg, err := dbProject.ToConfig()
-		if err != nil {
-			logger.Error("Webhook: failed to build project config: "+err.Error(), cfg)
-			return c.Status(500).SendString("project config error")
-		}
-
-		// F5: Check if project is pinned — record commit but skip deployment
-		// (FullDeployPipeline calls AddCommitToHistory internally, so we don't here)
-		if dbProject.IsPinned {
-			database.AddCommitToHistory(dbProject.ID, data.Hash, data.CommitMsg, "webhook")
-			database.UpdateLastCommitInfo(dbProject.ServiceDir, data.Hash, data.CommitMsg)
-			logger.Info(fmt.Sprintf("📌 Project '%s' pinned. Commit %s recorded, NOT deployed.", dbProject.ServiceName, data.Hash[:8]), projectCfg)
-			return c.SendString("Pinned — commit recorded")
-		}
-
-		// Step 6: Update last commit info on the project row, then enqueue.
-		// AddCommitToHistory is called inside FullDeployPipeline — do NOT call it here too.
-		database.UpdateLastCommitInfo(dbProject.ServiceDir, data.Hash, data.CommitMsg)
-		if projectCfg.MongoDBURI == "" {
-			// No MongoDB: deploy directly from the webhook on this node
-			actions.EnqueueDeployment(projectCfg, data.Hash, data.CommitMsg, actions.FullDeployPipeline)
-		} else {
-			// MongoDB configured: write commit to MongoDB → change stream fires on ALL fleet nodes → each node deploys
-			go database.UpdateCommitHash(projectCfg, data.Hash)
-		}
-
-		logger.Info(fmt.Sprintf("🚀 WEBHOOK TRIGGERED: %s (Commit: %s)", projectCfg.ServiceName, data.Hash[:8]), projectCfg)
-		return c.SendString("Deployment initiated")
+		return handleWebhookDeploy(c, cfg)
+	})
+	app.Post("/webhook/deploy", func(c fiber.Ctx) error {
+		return handleWebhookDeploy(c, cfg)
 	})
 
 	// --- 2. DASHBOARD & AUTH ---
@@ -290,6 +230,9 @@ func StartUnifiedServer(cfg *parser.Config) {
 			SMTPPass      string `json:"smtp_pass"`
 			SudoPass      string `json:"sudo_pass"`
 			PublicIP      string `json:"public_ip"`
+			DeployMode    string `json:"deploy_mode"`
+			ReleaseAsset  string `json:"release_asset"`
+			BinaryPath    string `json:"binary_path"`
 		}
 		var req CreateRequest
 		if err := c.Bind().JSON(&req); err != nil {
@@ -375,6 +318,15 @@ func StartUnifiedServer(cfg *parser.Config) {
 		if req.WebhookSecret != "" {
 			projectCfg.WebhookSecret = req.WebhookSecret
 		}
+		if req.DeployMode != "" {
+			projectCfg.DeployMode = req.DeployMode
+		}
+		if req.ReleaseAsset != "" {
+			projectCfg.ReleaseAsset = req.ReleaseAsset
+		}
+		if req.BinaryPath != "" {
+			projectCfg.BinaryPath = req.BinaryPath
+		}
 
 		if err := actions.SetupProjectFolder(&projectCfg); err != nil {
 			return c.Status(500).SendString("Folder Setup Failed: " + err.Error())
@@ -413,6 +365,9 @@ func StartUnifiedServer(cfg *parser.Config) {
 			SudoPass      *string `json:"sudo_pass"`
 			WebhookSecret *string `json:"webhook_secret"`
 			MongoDBURI    *string `json:"mongodb_uri"`
+			DeployMode    *string `json:"deploy_mode"`
+			ReleaseAsset  *string `json:"release_asset"`
+			BinaryPath    *string `json:"binary_path"`
 		}
 
 		var req UpdateRequest
@@ -460,6 +415,15 @@ func StartUnifiedServer(cfg *parser.Config) {
 		}
 		if req.MongoDBURI != nil {
 			appCfg.MongoDBURI = *req.MongoDBURI
+		}
+		if req.DeployMode != nil {
+			appCfg.DeployMode = *req.DeployMode
+		}
+		if req.ReleaseAsset != nil {
+			appCfg.ReleaseAsset = *req.ReleaseAsset
+		}
+		if req.BinaryPath != nil {
+			appCfg.BinaryPath = *req.BinaryPath
 		}
 
 		// Port conflict check
@@ -580,6 +544,73 @@ func StartUnifiedServer(cfg *parser.Config) {
 		return nil
 	})
 
+	api.Get("/system/version", func(c fiber.Ctx) error {
+		resp := fiber.Map{
+			"version":    parser.AppVersion,
+			"commit":     parser.AppCommit,
+			"build_time": parser.AppBuildTime,
+		}
+		if c.Query("check") == "1" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			rel, err := actions.CheckLatestSelfRelease(ctx, actions.DefaultSelfRepoURL, "", "")
+			if err != nil {
+				resp["check_error"] = err.Error()
+			} else {
+				resp["latest_version"] = rel.TagName
+				cur := strings.TrimPrefix(strings.TrimSpace(parser.AppVersion), "v")
+				lat := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+				resp["update_available"] = (cur == "" || cur == "dev" || cur != lat)
+			}
+		}
+		return c.JSON(resp)
+	})
+
+	api.Post("/system/update", func(c fiber.Ctx) error {
+		type req struct {
+			Tag     string `json:"tag"`
+			Force   bool   `json:"force"`
+			RepoURL string `json:"repo_url"`
+		}
+		var r req
+		_ = c.Bind().JSON(&r)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+
+		res, err := actions.SelfUpdate(ctx, actions.SelfUpdateOptions{
+			RepoURL:        r.RepoURL,
+			TargetTag:      r.Tag,
+			CurrentVersion: parser.AppVersion,
+			Force:          r.Force,
+		})
+		if err != nil {
+			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+		}
+		if !res.Updated {
+			return c.JSON(fiber.Map{
+				"updated":     false,
+				"old_version": res.OldVersion,
+				"new_version": res.NewVersion,
+				"message":     fmt.Sprintf("Already running latest version (%s)", res.NewVersion),
+			})
+		}
+
+		logger.Info(fmt.Sprintf("⬆️  CICD binary self-updated: %s → %s (%s). Restarting...", res.OldVersion, res.NewVersion, res.BinaryPath), cfg)
+		actions.Notify(cfg, "⬆️ CICD Updated", fmt.Sprintf("Orchestrator updated from %s to %s on node %s. Restarting service...", res.OldVersion, res.NewVersion, cfg.PublicIP))
+		go func() {
+			time.Sleep(1 * time.Second)
+			os.Exit(0)
+		}()
+		return c.JSON(fiber.Map{
+			"updated":     true,
+			"old_version": res.OldVersion,
+			"new_version": res.NewVersion,
+			"asset_name":  res.AssetName,
+			"message":     fmt.Sprintf("Updated to %s. Orchestrator is restarting...", res.NewVersion),
+		})
+	})
+
 	api.Post("/projects/:id/stop", func(c fiber.Ctx) error {
 		project, err := database.GetProjectByID(c.Params("id"))
 		if err != nil {
@@ -614,10 +645,42 @@ func StartUnifiedServer(cfg *parser.Config) {
 		return c.JSON(entries)
 	})
 
+	// Release asset picker helper for Dashboard UI (create & edit modals)
+	api.Post("/projects/release-assets", func(c fiber.Ctx) error {
+		type req struct {
+			ProjectID   int    `json:"project_id"`
+			RepoURL     string `json:"repo_url"`
+			GitPassword string `json:"git_password"`
+			Tag         string `json:"tag"`
+		}
+		var r req
+		if err := c.Bind().JSON(&r); err != nil || strings.TrimSpace(r.RepoURL) == "" {
+			return c.Status(400).JSON(fiber.Map{"error": "Missing repo_url"})
+		}
+		token := r.GitPassword
+		if token == "" && r.ProjectID > 0 {
+			if p, err := database.GetProjectByID(strconv.Itoa(r.ProjectID)); err == nil && p != nil {
+				token = p.GithubToken
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		rel, err := actions.FetchGitHubRelease(ctx, normalizeRepoURL(r.RepoURL), token, r.Tag)
+		if err != nil {
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+		}
+		return c.JSON(fiber.Map{
+			"tag_name": rel.TagName,
+			"assets":   rel.Assets,
+		})
+	})
+
 	// F4: Rollback
 	api.Post("/projects/:id/rollback", func(c fiber.Ctx) error {
 		type req struct {
-			CommitHash string `json:"commit_hash"`
+			CommitHash  string `json:"commit_hash"`
+			ReleaseTag  string `json:"release_tag"`
+			ReleaseHash string `json:"release_hash"`
 		}
 		var r req
 		if err := c.Bind().Body(&r); err != nil || r.CommitHash == "" {
@@ -631,8 +694,12 @@ func StartUnifiedServer(cfg *parser.Config) {
 		if err != nil {
 			return c.Status(500).SendString(err.Error())
 		}
-		go actions.RollbackToCommit(appCfg, r.CommitHash)
-		return c.JSON(fiber.Map{"message": "Rollback initiated to " + r.CommitHash[:8]})
+		go actions.RollbackToDeployment(appCfg, r.CommitHash, r.ReleaseTag, r.ReleaseHash)
+		short := r.CommitHash
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		return c.JSON(fiber.Map{"message": "Rollback initiated to " + short})
 	})
 
 	// F5: Pin/Unpin
@@ -688,9 +755,21 @@ func StartUnifiedServer(cfg *parser.Config) {
 			return c.Status(404).SendString("Not found")
 		}
 		actions.StopAppProcess(project.ServiceDir)
+		appCfg, _ := project.ToConfig()
+
+		if err := actions.CleanupProjectDir(project.ServiceDir, project.ServiceUser); err != nil {
+			logger.Warn(fmt.Sprintf("⚠️  Directory cleanup warning for '%s' (%s): %v", project.ServiceName, project.ServiceDir, err), cfg)
+		} else {
+			logger.Info(fmt.Sprintf("🧹 Deleted project files at %s", project.ServiceDir), cfg)
+		}
+
 		if err := database.DeleteProject(c.Params("id")); err != nil {
 			return c.Status(500).SendString(err.Error())
 		}
+		if appCfg != nil && appCfg.MongoDBURI != "" {
+			go database.DeleteProjectFromMongo(appCfg)
+		}
+
 		actions.Notify(cfg, "🗑️ Project Deleted", fmt.Sprintf("Project '%s' (Path: %s) was permanently removed from node %s.", project.ServiceName, project.ServiceDir, cfg.PublicIP))
 		return c.SendString("Deleted")
 	})
@@ -1153,19 +1232,279 @@ type WebhookData struct {
 	CommitMsg string
 }
 
-// parseWebhookPayload extracts the raw fields from a GitHub push event body.
-// All validation (repo match, branch match) is done by the caller after a DB lookup.
-func parseWebhookPayload(c fiber.Ctx) (*WebhookData, error) {
-	p := jsjson.MustParse(string(c.Body()))
-	data := &WebhookData{}
-	data.Hash, _ = p.Get("head_commit", "id").String()
-	data.Branch, _ = p.Get("ref").String()
-	data.Repo, _ = p.Get("repository", "html_url").String()
-	data.CommitMsg, _ = p.Get("head_commit", "message").String()
-	if data.Repo == "" {
+type ParsedWebhookTrigger struct {
+	Kind      string
+	RepoURL   string
+	Branch    string
+	Hash      string
+	CommitMsg string
+	Action    string
+	TagName   string
+	Assets    []actions.GitHubAsset
+}
+
+func normalizeRepoURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	return s
+}
+
+func verifyTimestamp(tsHeader string, now time.Time) error {
+	tsHeader = strings.TrimSpace(tsHeader)
+	if tsHeader == "" {
+		return nil
+	}
+	unixSec, err := strconv.ParseInt(tsHeader, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid X-CICD-Timestamp")
+	}
+	if math.Abs(float64(now.Unix()-unixSec)) > 60 {
+		return fmt.Errorf("timestamp outside 60s replay window")
+	}
+	return nil
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseWebhookTrigger(eventHeader string, body []byte) (*ParsedWebhookTrigger, error) {
+	var payload struct {
+		Action     string `json:"action"`
+		Ref        string `json:"ref"`
+		RepoURL    string `json:"repo_url"`
+		Branch     string `json:"branch"`
+		Repository struct {
+			HTMLURL string `json:"html_url"`
+		} `json:"repository"`
+		HeadCommit struct {
+			ID      string `json:"id"`
+			Message string `json:"message"`
+		} `json:"head_commit"`
+		Release struct {
+			TagName         string                `json:"tag_name"`
+			TargetCommitish string                `json:"target_commitish"`
+			Draft           bool                  `json:"draft"`
+			Prerelease      bool                  `json:"prerelease"`
+			Assets          []actions.GitHubAsset `json:"assets"`
+		} `json:"release"`
+	}
+
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("invalid JSON payload: %w", err)
+	}
+
+	repo := normalizeRepoURL(payload.RepoURL)
+	if repo == "" {
+		repo = normalizeRepoURL(payload.Repository.HTMLURL)
+	}
+	if repo == "" {
 		return nil, fmt.Errorf("missing repository url in payload")
 	}
-	return data, nil
+
+	ev := strings.ToLower(strings.TrimSpace(eventHeader))
+	if ev == "release" || (payload.Release.TagName != "" && payload.Ref == "") {
+		return &ParsedWebhookTrigger{
+			Kind:    "release",
+			RepoURL: repo,
+			Branch:  strings.TrimSpace(payload.Release.TargetCommitish),
+			Action:  strings.ToLower(strings.TrimSpace(payload.Action)),
+			TagName: strings.TrimSpace(payload.Release.TagName),
+			Assets:  payload.Release.Assets,
+		}, nil
+	}
+
+	if ev == "push" || payload.Ref != "" {
+		return &ParsedWebhookTrigger{
+			Kind:      "push",
+			RepoURL:   repo,
+			Branch:    payload.Ref,
+			Hash:      payload.HeadCommit.ID,
+			CommitMsg: payload.HeadCommit.Message,
+		}, nil
+	}
+
+	return &ParsedWebhookTrigger{
+		Kind:    "api_deploy",
+		RepoURL: repo,
+		Branch:  strings.TrimSpace(payload.Branch),
+	}, nil
+}
+
+func handleWebhookDeploy(c fiber.Ctx, cfg *parser.Config) error {
+	event := c.Get("X-Github-Event")
+	if event == "ping" {
+		return c.SendString("Pong")
+	}
+
+	if err := verifySignature(c, cfg.WebhookSecret); err != nil {
+		logger.Warn("Unauthorized webhook: "+err.Error(), cfg)
+		actions.Notify(cfg, "🛡️ Security: Unauthorized Webhook", fmt.Sprintf("A webhook hit from %s was rejected: %v", c.IP(), err))
+		return c.Status(401).SendString(err.Error())
+	}
+
+	if err := verifyTimestamp(c.Get("X-CICD-Timestamp"), time.Now()); err != nil {
+		logger.Warn("Rejected stale webhook: "+err.Error(), cfg)
+		return c.Status(401).SendString(err.Error())
+	}
+
+	trig, err := parseWebhookTrigger(event, c.Body())
+	if err != nil {
+		return c.Status(200).SendString(err.Error())
+	}
+
+	projects, err := database.GetProjectsByRepoURL(trig.RepoURL)
+	if err != nil || len(projects) == 0 {
+		logger.Warn(fmt.Sprintf("Webhook for unknown repo: %s", trig.RepoURL), cfg)
+		return c.Status(200).SendString("repo not registered")
+	}
+
+	switch trig.Kind {
+	case "release":
+		if trig.Action != "" && trig.Action != "published" && trig.Action != "released" {
+			return c.Status(200).SendString("ignored release action: " + trig.Action)
+		}
+		if trig.TagName == "" {
+			return c.Status(200).SendString("missing release tag")
+		}
+
+		triggered := 0
+		for _, dbProject := range projects {
+			if trig.Branch != "" && !isHexSHA(trig.Branch) && trig.Branch != dbProject.Branch {
+				continue
+			}
+			projectCfg, err := dbProject.ToConfig()
+			if err != nil {
+				logger.Error("Webhook: failed to build project config: "+err.Error(), cfg)
+				continue
+			}
+			rel := &actions.GitHubRelease{TagName: trig.TagName, Assets: trig.Assets}
+			if len(rel.Assets) == 0 {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				fetched, fErr := actions.FetchGitHubRelease(ctx, trig.RepoURL, projectCfg.GitPassword, trig.TagName)
+				cancel()
+				if fErr == nil && fetched != nil {
+					rel = fetched
+				}
+			}
+			releaseHash := actions.ComputeReleaseSnapshotHash(rel)
+			msg := "Release " + trig.TagName
+
+			if dbProject.IsPinned {
+				database.AddDeploymentToHistory(dbProject.ID, dbProject.LastCommitHash, trig.TagName, releaseHash, msg, "webhook")
+				database.UpdateLastReleaseInfo(dbProject.ServiceDir, trig.TagName, releaseHash)
+				logger.Info(fmt.Sprintf("📌 Project '%s' pinned. Release %s recorded, NOT deployed.", dbProject.ServiceName, trig.TagName), projectCfg)
+				continue
+			}
+
+			projectCfg.ReleaseTag = trig.TagName
+			projectCfg.ReleaseHash = releaseHash
+			database.UpdateLastReleaseInfo(dbProject.ServiceDir, trig.TagName, releaseHash)
+			if projectCfg.MongoDBURI == "" {
+				actions.EnqueueDeployment(projectCfg, "", msg, actions.FullDeployPipeline)
+			} else {
+				go database.UpdateFleetDeployment(projectCfg, "", trig.TagName, releaseHash)
+			}
+			triggered++
+			logger.Info(fmt.Sprintf("🚀 RELEASE WEBHOOK TRIGGERED: %s (Tag: %s)", projectCfg.ServiceName, trig.TagName), projectCfg)
+		}
+		if triggered == 0 {
+			return c.Status(200).SendString("no matching project deployed")
+		}
+		return c.SendString("Release deployment initiated")
+
+	case "api_deploy":
+		triggered := 0
+		for _, dbProject := range projects {
+			if trig.Branch != "" && trig.Branch != dbProject.Branch {
+				continue
+			}
+			projectCfg, err := dbProject.ToConfig()
+			if err != nil {
+				logger.Error("API deploy: failed to build project config: "+err.Error(), cfg)
+				continue
+			}
+			if dbProject.IsPinned {
+				logger.Info(fmt.Sprintf("📌 Project '%s' pinned. API deploy ignored.", dbProject.ServiceName), projectCfg)
+				continue
+			}
+
+			msg := "API deploy trigger"
+			if projectCfg.DeployMode == "release" || projectCfg.ReleaseAsset != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				rel, err := actions.FetchGitHubRelease(ctx, trig.RepoURL, projectCfg.GitPassword, "")
+				cancel()
+				if err != nil {
+					logger.Error(fmt.Sprintf("API deploy failed fetching latest release for %s: %v", dbProject.ServiceName, err), projectCfg)
+					return c.Status(400).SendString("failed to resolve latest GitHub release: " + err.Error())
+				}
+				releaseHash := actions.ComputeReleaseSnapshotHash(rel)
+				projectCfg.ReleaseTag = rel.TagName
+				projectCfg.ReleaseHash = releaseHash
+				msg = "Release " + rel.TagName
+				database.UpdateLastReleaseInfo(dbProject.ServiceDir, rel.TagName, releaseHash)
+			}
+
+			if projectCfg.MongoDBURI == "" {
+				actions.EnqueueDeployment(projectCfg, "", msg, actions.FullDeployPipeline)
+			} else {
+				go database.UpdateFleetDeployment(projectCfg, "", projectCfg.ReleaseTag, projectCfg.ReleaseHash)
+			}
+			triggered++
+			logger.Info(fmt.Sprintf("🚀 API DEPLOY TRIGGERED: %s", projectCfg.ServiceName), projectCfg)
+		}
+		if triggered == 0 {
+			return c.Status(200).SendString("no matching project deployed")
+		}
+		return c.SendString("Deployment initiated")
+
+	default: // "push"
+		if trig.Hash == "" {
+			return c.Status(200).SendString("no commit hash")
+		}
+		deployed := 0
+		branchMismatch := false
+		for _, dbProject := range projects {
+			if trig.Branch != "refs/heads/"+dbProject.Branch {
+				branchMismatch = true
+				logger.Info(fmt.Sprintf("Branch skip for %s: got %s, watching refs/heads/%s", dbProject.ServiceName, trig.Branch, dbProject.Branch), cfg)
+				continue
+			}
+			projectCfg, err := dbProject.ToConfig()
+			if err != nil {
+				logger.Error("Webhook: failed to build project config: "+err.Error(), cfg)
+				continue
+			}
+			if dbProject.IsPinned {
+				database.AddCommitToHistory(dbProject.ID, trig.Hash, trig.CommitMsg, "webhook")
+				database.UpdateLastCommitInfo(dbProject.ServiceDir, trig.Hash, trig.CommitMsg)
+				logger.Info(fmt.Sprintf("📌 Project '%s' pinned. Commit %s recorded, NOT deployed.", dbProject.ServiceName, trig.Hash[:8]), projectCfg)
+				return c.SendString("Pinned — commit recorded")
+			}
+
+			database.UpdateLastCommitInfo(dbProject.ServiceDir, trig.Hash, trig.CommitMsg)
+			if projectCfg.MongoDBURI == "" {
+				actions.EnqueueDeployment(projectCfg, trig.Hash, trig.CommitMsg, actions.FullDeployPipeline)
+			} else {
+				go database.UpdateCommitHash(projectCfg, trig.Hash)
+			}
+			deployed++
+			logger.Info(fmt.Sprintf("🚀 WEBHOOK TRIGGERED: %s (Commit: %s)", projectCfg.ServiceName, trig.Hash[:8]), projectCfg)
+		}
+		if deployed == 0 && branchMismatch {
+			return c.Status(200).SendString("branch mismatch")
+		}
+		return c.SendString("Deployment initiated")
+	}
 }
 
 // F14: Get CPU% and Memory for a process

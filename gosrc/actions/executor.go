@@ -84,6 +84,50 @@ func SetupProjectFolder(cfg *parser.Config) error {
 	return nil
 }
 
+// CleanupProjectDir safely deletes a project's deployment directory and sudoers entry.
+func CleanupProjectDir(serviceDir, serviceUser string) error {
+	if serviceUser != "" {
+		_ = RemoveSudoPrivileges(serviceUser)
+	}
+
+	trimmed := strings.TrimSpace(serviceDir)
+	if trimmed == "" {
+		return fmt.Errorf("empty service directory")
+	}
+
+	clean := filepath.Clean(trimmed)
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return fmt.Errorf("invalid service directory %q: %w", serviceDir, err)
+	}
+
+	// Refuse shallow or protected system paths so a bad DB row can never wipe / or /home
+	vol := filepath.VolumeName(abs)
+	noVol := strings.TrimRight(strings.TrimPrefix(filepath.ToSlash(abs), filepath.ToSlash(vol)), "/")
+	if noVol == "" {
+		noVol = "/"
+	}
+	protected := map[string]bool{
+		"/": true, "/home": true, "/var": true, "/var/www": true,
+		"/etc": true, "/usr": true, "/bin": true, "/sbin": true, "/root": true,
+		"/tmp": true, "/opt": true, "/srv": true,
+	}
+	if protected[strings.ToLower(noVol)] {
+		return fmt.Errorf("refusing to delete protected directory: %s", abs)
+	}
+	// Require at least 2 path components beyond root/volume (e.g. /home/app-abc123)
+	rel := strings.Trim(noVol, "/")
+	parts := strings.Split(rel, "/")
+	if rel == "" || len(parts) < 2 {
+		return fmt.Errorf("refusing to delete shallow directory: %s", abs)
+	}
+
+	if err := os.RemoveAll(abs); err != nil {
+		return fmt.Errorf("failed to remove project directory %s: %w", abs, err)
+	}
+	return nil
+}
+
 // GrantSudoPrivileges creates a temporary sudoers entry that grants NOPASSWD: ALL
 // for the service user for the duration of install.sh execution.
 // The entry is removed immediately after the script completes (via defer).
@@ -425,6 +469,9 @@ func RunDeployment(cfg *parser.Config) error {
 				"CICD_PID_FILE="+filepath.Join(logDir, "app.pid"),
 				"CICD_SERVICE_NAME="+cfg.ServiceName,
 				"CICD_SERVICE_DIR="+cfg.ServiceDir,
+				"CICD_BINARY_PATH="+cfg.BinaryFullPath,
+				"CICD_RELEASE_TAG="+cfg.ReleaseTag,
+				"CICD_RELEASE_HASH="+cfg.ReleaseHash,
 			)
 			// Only set SUDO_ASKPASS when using the askpass helper strategy.
 			// For JIT NOPASSWD mode, leaving it unset avoids breaking `sudo -A`.
@@ -499,16 +546,30 @@ func RunDeployment(cfg *parser.Config) error {
 }
 
 // ═══════════════════════════════════════════════════════
-//  F4 — Rollback to Any Commit
+//  F4 — Rollback to Any Commit (and Release Snapshot)
 // ═══════════════════════════════════════════════════════
 
 func RollbackToCommit(cfg *parser.Config, commitHash string) error {
-	Notify(cfg, "⏪ Manual Rollback", fmt.Sprintf("Initiating manual rollback for service '%s' to commit %s", cfg.ServiceName, truncHash(commitHash)))
+	projectID, _ := database.GetProjectIDByDir(cfg.ServiceDir)
+	releaseTag := cfg.ReleaseTag
+	releaseHash := cfg.ReleaseHash
+	if projectID > 0 && releaseTag == "" && releaseHash == "" {
+		if t, h, err := database.GetReleaseForCommit(projectID, commitHash, ""); err == nil {
+			releaseTag = t
+			releaseHash = h
+		}
+	}
+	return RollbackToDeployment(cfg, commitHash, releaseTag, releaseHash)
+}
+
+// RollbackToDeployment restores both the target Git commit and its matching release binary.
+func RollbackToDeployment(cfg *parser.Config, commitHash, releaseTag, releaseHash string) error {
+	Notify(cfg, "⏪ Manual Rollback", fmt.Sprintf("Initiating rollback for service '%s' to commit %s", cfg.ServiceName, truncHash(commitHash)))
 	codebasePath := filepath.Join(cfg.ServiceDir, "codebase")
 	logPath := filepath.Join(cfg.ServiceDir, ".cicdlog", "deploy.log")
 	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	if logFile != nil {
-		writeSeparator(logFile, "⏪ ROLLBACK TO "+commitHash[:8], cfg.ServiceName)
+		writeSeparator(logFile, "⏪ ROLLBACK TO "+truncHash(commitHash), cfg.ServiceName)
 		logFile.Close()
 	}
 
@@ -545,6 +606,32 @@ func RollbackToCommit(cfg *parser.Config, commitHash string) error {
 
 	cfg.ServiceDir = oldDir
 
+	// 2b. Restore matching release binary (local cache first, then GitHub Release tag)
+	cfg.ReleaseTag = releaseTag
+	cfg.ReleaseHash = releaseHash
+	cfg.BinaryFullPath = ""
+	if IsReleaseModeEnabled(cfg, codebasePath) {
+		restoredPath, ok, err := RestoreCachedRelease(cfg, codebasePath, releaseHash)
+		if err != nil {
+			logger.Warn(fmt.Sprintf("⚠️ Cached release restore failed: %v — trying GitHub Release", err), cfg)
+		}
+		if ok {
+			cfg.BinaryFullPath = restoredPath
+			logger.Info(fmt.Sprintf("♻️  Restored cached release binary (%s) for rollback", truncHash(releaseHash)), cfg)
+		} else {
+			placedPath, relTag, relHash, _, errRel := syncAndPlaceReleaseBinary(cfg, codebasePath, releaseTag)
+			if errRel != nil {
+				logger.Error("Rollback release fetch failed: "+errRel.Error(), cfg)
+				database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
+				sendNotification(cfg, fmt.Sprintf("🔥 Rollback FAILED for '%s' to %s: %v", cfg.ServiceName, truncHash(commitHash), errRel))
+				return errRel
+			}
+			cfg.ReleaseTag = relTag
+			cfg.ReleaseHash = relHash
+			cfg.BinaryFullPath = placedPath
+		}
+	}
+
 	// Rollbacks must always execute install.sh to ensure environment consistency (EC-11 / EC-14)
 	cfg.SkipInstallHash = true
 
@@ -552,21 +639,22 @@ func RollbackToCommit(cfg *parser.Config, commitHash string) error {
 	if err := RunDeployment(cfg); err != nil {
 		logger.Error("Rollback deployment failed: "+err.Error(), cfg)
 		database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
-		sendNotification(cfg, fmt.Sprintf("🔥 Rollback FAILED for '%s' to %s: %v", cfg.ServiceName, commitHash[:8], err))
+		sendNotification(cfg, fmt.Sprintf("🔥 Rollback FAILED for '%s' to %s: %v", cfg.ServiceName, truncHash(commitHash), err))
 		return err
 	}
 
 	// 4. Update history
 	if projectID > 0 {
-		database.MarkCommitRolledBack(projectID, commitHash)
-		database.SetCurrentCommit(projectID, commitHash)
+		database.MarkDeploymentRolledBack(projectID, commitHash, cfg.ReleaseHash)
+		database.SetCurrentDeployment(projectID, commitHash, cfg.ReleaseHash)
 	}
 	database.UpdateCommitHashLocal(cfg.ServiceDir, commitHash)
+	database.UpdateLastReleaseInfo(cfg.ServiceDir, cfg.ReleaseTag, cfg.ReleaseHash)
 
 	// 5. Post-deploy health check
 	go PostDeployHealthCheck(cfg, commitHash, "rollback", 1)
 
-	logger.Info(fmt.Sprintf("⏪ Rollback to %s complete", commitHash[:8]), cfg)
+	logger.Info(fmt.Sprintf("⏪ Rollback to %s complete", truncHash(commitHash)), cfg)
 	return nil
 }
 
@@ -624,7 +712,7 @@ func PostDeployHealthCheck(cfg *parser.Config, hash, trigger string, depth int) 
 
 	if alive {
 		if projectID > 0 {
-			database.SetCurrentCommit(projectID, hash)
+			database.SetCurrentDeployment(projectID, hash, cfg.ReleaseHash)
 		}
 		status := "running"
 		if runMode == RunModeDelegating {
@@ -640,13 +728,13 @@ func PostDeployHealthCheck(cfg *parser.Config, hash, trigger string, depth int) 
 	logger.Error(fmt.Sprintf("⚠️  HEALTH CHECK FAILED for %s after 15s", cfg.ServiceName), cfg)
 	database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
 
-	// Auto-rollback if we have a previous good commit and haven't already rolled back
+	// Auto-rollback if we have a previous good snapshot (either different commit or different release binary)
 	if depth < 1 && projectID > 0 {
-		prevHash, err := database.GetPreviousCurrentCommit(projectID)
-		if err == nil && prevHash != "" && prevHash != hash {
-			logger.Warn(fmt.Sprintf("⏪ Auto-rolling back to previous commit %s...", truncHash(prevHash)), cfg)
+		prevHash, prevRelTag, prevRelHash, err := database.GetPreviousCurrentDeployment(projectID)
+		if err == nil && prevHash != "" && (prevHash != hash || (prevRelHash != "" && prevRelHash != cfg.ReleaseHash)) {
+			logger.Warn(fmt.Sprintf("⏪ Auto-rolling back to previous commit %s (release %s)...", truncHash(prevHash), truncHash(prevRelHash)), cfg)
 			Notify(cfg, "⚠️ Health Check Failed", fmt.Sprintf("Service '%s' failed health check. Auto-rolling back to commit %s.", cfg.ServiceName, truncHash(prevHash)))
-			RollbackToCommit(cfg, prevHash)
+			RollbackToDeployment(cfg, prevHash, prevRelTag, prevRelHash)
 			return
 		}
 	}
@@ -709,6 +797,34 @@ func GetRepoHash(cfg *parser.Config) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+func syncAndPlaceReleaseBinary(cfg *parser.Config, codebasePath, targetTag string) (placedPath, releaseTag, releaseHash, assetName string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+	defer cancel()
+
+	rel, err := FetchGitHubRelease(ctx, cfg.RepoURL, cfg.GitPassword, targetTag)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	asset, err := SelectReleaseAsset(ctx, rel, "", codebasePath, cfg.GitPassword, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	releaseHash = ComputeReleaseHash(rel.TagName, asset)
+	stagedPath, isArchive, err := StageReleaseAsset(ctx, cfg, rel, asset, releaseHash)
+	if err != nil {
+		return "", "", "", "", err
+	}
+
+	// Stop existing process before overwriting binary inside codebase/ to avoid ETXTBSY
+	StopAppProcess(cfg.ServiceDir)
+
+	placedPath, err = PlaceStagedBinary(cfg, codebasePath, stagedPath, asset.Name, isArchive)
+	if err != nil {
+		return "", "", "", "", err
+	}
+	return placedPath, rel.TagName, releaseHash, asset.Name, nil
+}
+
 // FullDeployPipeline is the standard deployment function used by the queue.
 func FullDeployPipeline(cfg *parser.Config, commitHash, commitMsg string) {
 	Notify(cfg, "🚀 Deployment Started", fmt.Sprintf("Triggering build for %s on branch %s", cfg.ServiceName, cfg.Branch))
@@ -723,7 +839,7 @@ func FullDeployPipeline(cfg *parser.Config, commitHash, commitMsg string) {
 	}
 
 	trigger := "webhook"
-	// If hash is missing (e.g. manual create), detect it after sync
+	// If hash is missing (e.g. manual create or release trigger), detect it after sync
 	if commitHash == "" {
 		trigger = "manual"
 		if h, err := GetRepoHash(cfg); err == nil {
@@ -731,9 +847,27 @@ func FullDeployPipeline(cfg *parser.Config, commitHash, commitMsg string) {
 		}
 	}
 
-	// Record commit in history
+	codebasePath := filepath.Join(cfg.ServiceDir, "codebase")
+	if IsReleaseModeEnabled(cfg, codebasePath) {
+		placedPath, relTag, relHash, assetName, err := syncAndPlaceReleaseBinary(cfg, codebasePath, cfg.ReleaseTag)
+		if err != nil {
+			logger.Error("Release Fetch Failed: "+err.Error(), cfg)
+			database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
+			Notify(cfg, "🔥 Release Fetch Failed", fmt.Sprintf("Release binary sync failed for '%s': %v", cfg.ServiceName, err))
+			return
+		}
+		cfg.ReleaseTag = relTag
+		cfg.ReleaseHash = relHash
+		cfg.BinaryFullPath = placedPath
+		if commitMsg == "" {
+			commitMsg = fmt.Sprintf("Release %s (%s)", relTag, assetName)
+		}
+		logger.Info(fmt.Sprintf("📦 Release binary ready: %s (tag: %s, release: %s)", placedPath, relTag, truncHash(relHash)), cfg)
+	}
+
+	// Record commit + release snapshot in history
 	if projectID > 0 {
-		database.AddCommitToHistory(projectID, commitHash, commitMsg, trigger)
+		database.AddDeploymentToHistory(projectID, commitHash, cfg.ReleaseTag, cfg.ReleaseHash, commitMsg, trigger)
 	}
 
 	if err := RunDeployment(cfg); err != nil {
@@ -741,13 +875,13 @@ func FullDeployPipeline(cfg *parser.Config, commitHash, commitMsg string) {
 		database.SetDeployStatusByDir(cfg.ServiceDir, "failed")
 		Notify(cfg, "🔥 Build Failed", fmt.Sprintf("Deployment script or installation failed for '%s': %v", cfg.ServiceName, err))
 
-		// Auto-rollback if we have a previous good commit
+		// Auto-rollback if we have a previous good snapshot
 		if projectID > 0 {
-			prevHash, errPrev := database.GetPreviousCurrentCommit(projectID)
-			if errPrev == nil && prevHash != "" && prevHash != commitHash {
-				logger.Warn(fmt.Sprintf("⏪ Auto-rolling back to previous stable commit %s due to build failure...", truncHash(prevHash)), cfg)
+			prevHash, prevRelTag, prevRelHash, errPrev := database.GetPreviousCurrentDeployment(projectID)
+			if errPrev == nil && prevHash != "" && (prevHash != commitHash || (prevRelHash != "" && prevRelHash != cfg.ReleaseHash)) {
+				logger.Warn(fmt.Sprintf("⏪ Auto-rolling back to previous stable commit %s (release %s) due to build failure...", truncHash(prevHash), truncHash(prevRelHash)), cfg)
 				Notify(cfg, "⚠️ Build Failure Rollback", fmt.Sprintf("Service '%s' failed to build. Auto-rolling back to previous commit %s.", cfg.ServiceName, truncHash(prevHash)))
-				RollbackToCommit(cfg, prevHash)
+				RollbackToDeployment(cfg, prevHash, prevRelTag, prevRelHash)
 				return
 			}
 		}
@@ -756,6 +890,7 @@ func FullDeployPipeline(cfg *parser.Config, commitHash, commitMsg string) {
 
 	database.UpdateCommitHashLocal(cfg.ServiceDir, commitHash)
 	database.UpdateLastCommitInfo(cfg.ServiceDir, commitHash, commitMsg)
+	database.UpdateLastReleaseInfo(cfg.ServiceDir, cfg.ReleaseTag, cfg.ReleaseHash)
 
 	go PostDeployHealthCheck(cfg, commitHash, trigger, 0)
 }

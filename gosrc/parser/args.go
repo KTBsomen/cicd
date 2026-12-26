@@ -58,7 +58,23 @@ type Config struct {
 	// Deployment
 	DeployTimeout   int  // seconds, default 1800 (30 min)
 	SkipInstallHash bool // skip checking install.hash and force execution
+
+	// Release Binary Support
+	DeployMode     string // "source" (default) or "release"
+	ReleaseAsset   string // optional asset name or pattern (e.g. app-{{os}}-{{arch}})
+	BinaryPath     string // optional destination path relative to codebase/
+	ReleaseTag     string // active/target GitHub release tag for this deploy
+	ReleaseHash    string // deterministic release artifact hash for this deploy
+	TargetCommit   string // runtime-only target commit hash (e.g. from fleet sync)
+	BinaryFullPath string // runtime-only resolved binary path for CICD_BINARY_PATH
 }
+
+// Runtime build metadata populated by main() from -ldflags.
+var (
+	AppVersion   = "dev"
+	AppCommit    = "none"
+	AppBuildTime = "unknown"
+)
 
 // ExplicitFlags tracks which flags were explicitly provided on the command line.
 // Used by LoadGlobalSettings to decide: "only override from SQLite if user didn't pass this flag."
@@ -130,9 +146,12 @@ func (c *Config) Parse() {
 
 		// --- SECTION 2: SOURCE CONTROL ---
 		printCategory("📦 SOURCE CONTROL", []table.Row{
-			{"--branch", "Branch to monitor (Default: main)", "production"},
-			{"--git-username", "Username for private git access", "myuser"},
-			{"--git-password", "Token/Pass for private git access", "ghp_123..."},
+		{"--branch", "Branch to monitor (Default: main)", "production"},
+		{"--git-username", "Username for private git access", "myuser"},
+		{"--git-password", "Token/Pass for private git access", "ghp_123..."},
+		{"--deploy-mode", "Deploy mode: 'source' or 'release'", "release"},
+		{"--release-asset", "Release binary asset name/pattern", "app-{{os}}-{{arch}}"},
+		{"--binary-path", "Destination path inside codebase/", "target/release/app"},
 		}, text.FgHiCyan)
 
 		// --- SECTION 3: SYSTEM & PRIVILEGES ---
@@ -190,6 +209,9 @@ func (c *Config) Parse() {
 	flag.StringVar(&c.PublicIP, "public-ip", "", "Public IP for management")
 	flag.StringVar(&c.NotifyURL, "notify-url", "", "Slack/Discord webhook URL for failure alerts")
 	flag.IntVar(&c.DeployTimeout, "deploy-timeout", 1800, "Max seconds for install.sh (default 30 min)")
+	flag.StringVar(&c.DeployMode, "deploy-mode", "source", "Deploy mode: 'source' (git) or 'release' (git + GitHub release binary)")
+	flag.StringVar(&c.ReleaseAsset, "release-asset", "", "Optional GitHub release asset name or pattern (e.g. app-{{os}}-{{arch}})")
+	flag.StringVar(&c.BinaryPath, "binary-path", "", "Optional relative binary path inside codebase/ (e.g. target/release/app)")
 
 	flag.Parse()
 

@@ -25,6 +25,10 @@ var (
 )
 
 func main() {
+	parser.AppVersion = Version
+	parser.AppCommit = Commit
+	parser.AppBuildTime = BuildTime
+
 	// Initialize the multi-channel logger
 	logger.InitLogger()
 
@@ -157,7 +161,7 @@ func main() {
 	// 3. Watch MongoDB for remote config changes
 	go database.WatchChanges(&config, func(project *parser.Config) {
 		logger.Info(fmt.Sprintf("🔔 REMOTE TRIGGER: Deployment signal for %s", project.ServiceName), project)
-		actions.EnqueueDeployment(project, "", "", actions.FullDeployPipeline)
+		actions.EnqueueDeployment(project, project.TargetCommit, "", actions.FullDeployPipeline)
 	})
 
 	// Block on signal

@@ -18,27 +18,32 @@ import (
 )
 
 type Project struct {
-	ID             int       `json:"id"`
-	ServiceName    string    `json:"service_name"`
-	ServiceUser    string    `json:"service_user"`
-	RepoURL        string    `json:"repo_url"`
-	Branch         string    `json:"branch"`
-	PublicIp       string    `json:"public_ip"`
-	Webhook        string    `json:"webhook_port"`
-	AdminEmail     string    `json:"admin_email"`
-	ServiceDir     string    `json:"service_dir"`
-	User           string    `json:"user"`
-	LastCommitHash string    `json:"last_commit_hash"`
-	LastCommitMsg  string    `json:"last_commit_msg"`
-	History        any       `json:"history"`
-	GithubToken    string    `json:"github_token"`
-	GithubUsername string    `json:"github_username"`
-	SudoPass       string    `json:"sudo_pass"`
-	WebhookSecret  string    `json:"webhook_secret"`
-	MongoDBURI     string    `json:"mongodb_uri"`
-	IsPinned       bool      `json:"is_pinned"`
-	DeployStatus   string    `json:"deploy_status"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID              int       `json:"id"`
+	ServiceName     string    `json:"service_name"`
+	ServiceUser     string    `json:"service_user"`
+	RepoURL         string    `json:"repo_url"`
+	Branch          string    `json:"branch"`
+	PublicIp        string    `json:"public_ip"`
+	Webhook         string    `json:"webhook_port"`
+	AdminEmail      string    `json:"admin_email"`
+	ServiceDir      string    `json:"service_dir"`
+	User            string    `json:"user"`
+	LastCommitHash  string    `json:"last_commit_hash"`
+	LastCommitMsg   string    `json:"last_commit_msg"`
+	History         any       `json:"history"`
+	GithubToken     string    `json:"github_token"`
+	GithubUsername  string    `json:"github_username"`
+	SudoPass        string    `json:"sudo_pass"`
+	WebhookSecret   string    `json:"webhook_secret"`
+	MongoDBURI      string    `json:"mongodb_uri"`
+	IsPinned        bool      `json:"is_pinned"`
+	DeployStatus    string    `json:"deploy_status"`
+	DeployMode      string    `json:"deploy_mode"`
+	ReleaseAsset    string    `json:"release_asset"`
+	BinaryPath      string    `json:"binary_path"`
+	LastReleaseTag  string    `json:"last_release_tag"`
+	LastReleaseHash string    `json:"last_release_hash"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // CommitEntry represents a single deployment event in the commit history table
@@ -47,6 +52,8 @@ type CommitEntry struct {
 	ProjectID   int       `json:"project_id"`
 	CommitHash  string    `json:"commit_hash"`
 	CommitMsg   string    `json:"commit_msg"`
+	ReleaseTag  string    `json:"release_tag"`
+	ReleaseHash string    `json:"release_hash"`
 	Status      string    `json:"status"`       // current | intermediate | rolled_back
 	TriggeredBy string    `json:"triggered_by"` // webhook | manual | rollback | boot
 	StartedAt   time.Time `json:"started_at"`
@@ -105,6 +112,11 @@ func InitDB(cfg *parser.Config) error {
 		history         TEXT DEFAULT '[]',
 		is_pinned       INTEGER DEFAULT 0,
 		deploy_status   TEXT DEFAULT 'idle',
+		deploy_mode     TEXT DEFAULT 'source',
+		release_asset   TEXT DEFAULT '',
+		binary_path     TEXT DEFAULT '',
+		last_release_tag  TEXT DEFAULT '',
+		last_release_hash TEXT DEFAULT '',
 		created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
 		UNIQUE(repoURL,branch,serviceName)
     );
@@ -131,6 +143,8 @@ func InitDB(cfg *parser.Config) error {
 		project_id    INTEGER NOT NULL,
 		commit_hash   TEXT NOT NULL,
 		commit_msg    TEXT DEFAULT '',
+		release_tag   TEXT DEFAULT '',
+		release_hash  TEXT DEFAULT '',
 		status        TEXT DEFAULT 'intermediate',
 		triggered_by  TEXT DEFAULT 'webhook',
 		started_at    DATETIME,
@@ -142,6 +156,15 @@ func InitDB(cfg *parser.Config) error {
 	if err != nil {
 		return fmt.Errorf("failed to create tables: %v", err)
 	}
+
+	// Idempotent column upgrades for existing SQLite databases
+	ensureColumn("users", "deploy_mode", "TEXT DEFAULT 'source'")
+	ensureColumn("users", "release_asset", "TEXT DEFAULT ''")
+	ensureColumn("users", "binary_path", "TEXT DEFAULT ''")
+	ensureColumn("users", "last_release_tag", "TEXT DEFAULT ''")
+	ensureColumn("users", "last_release_hash", "TEXT DEFAULT ''")
+	ensureColumn("commit_history", "release_tag", "TEXT DEFAULT ''")
+	ensureColumn("commit_history", "release_hash", "TEXT DEFAULT ''")
 
 	// Enable WAL mode for better concurrent read performance
 	DB.Exec("PRAGMA journal_mode=WAL")
@@ -354,19 +377,45 @@ func GetJWTSecret() []byte {
 //  PROJECT CRUD
 // ═══════════════════════════════════════════════════════
 
+// ensureColumn adds a missing column to an existing SQLite table safely.
+func ensureColumn(table, column, colDef string) {
+	rows, err := DB.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == column {
+			return
+		}
+	}
+	_, _ = DB.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colDef))
+}
+
 // RegisterProject saves the configuration from CLI/Dashboard into SQLite.
 // It uses an "Upsert" (Insert or Update) so it doesn't create duplicates.
 func RegisterProject(cfg *parser.Config) error {
+	deployMode := cfg.DeployMode
+	if deployMode == "" {
+		deployMode = "source"
+	}
 	query := `
 	INSERT INTO users (
 		serviceName, serviceUser, repoURL, branch, publicIp, 
-		webhook, adminEmail, serviceDir, user, githubToken, githubUsername, sudoPass, webhookSecret, mongodb_uri
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		webhook, adminEmail, serviceDir, user, githubToken, githubUsername, sudoPass, webhookSecret, mongodb_uri,
+		deploy_mode, release_asset, binary_path
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(repoURL, branch, serviceName) DO UPDATE SET
 		serviceName=excluded.serviceName, serviceUser=excluded.serviceUser, publicIp=excluded.publicIp, 
 		webhook=excluded.webhook, adminEmail=excluded.adminEmail, serviceDir=excluded.serviceDir, 
 		user=excluded.user, githubToken=excluded.githubToken, githubUsername=excluded.githubUsername,
-		sudoPass=excluded.sudoPass, webhookSecret=excluded.webhookSecret, mongodb_uri=excluded.mongodb_uri`
+		sudoPass=excluded.sudoPass, webhookSecret=excluded.webhookSecret, mongodb_uri=excluded.mongodb_uri,
+		deploy_mode=excluded.deploy_mode, release_asset=excluded.release_asset, binary_path=excluded.binary_path`
 
 	_, err := DB.Exec(query,
 		cfg.ServiceName,
@@ -383,6 +432,9 @@ func RegisterProject(cfg *parser.Config) error {
 		cfg.SudoPass,
 		cfg.WebhookSecret,
 		cfg.MongoDBURI,
+		deployMode,
+		cfg.ReleaseAsset,
+		cfg.BinaryPath,
 	)
 
 	if err != nil {
@@ -396,11 +448,16 @@ func RegisterProject(cfg *parser.Config) error {
 
 // UpdateProject modifies an existing project's configuration by ID.
 func UpdateProject(id string, cfg *parser.Config) error {
+	deployMode := cfg.DeployMode
+	if deployMode == "" {
+		deployMode = "source"
+	}
 	query := `
 	UPDATE users SET 
 		serviceName=?, serviceUser=?, repoURL=?, branch=?, publicIp=?, 
 		webhook=?, adminEmail=?, serviceDir=?, user=?, githubToken=?, githubUsername=?,
-		sudoPass=?, webhookSecret=?, mongodb_uri=?
+		sudoPass=?, webhookSecret=?, mongodb_uri=?,
+		deploy_mode=?, release_asset=?, binary_path=?
 	WHERE id=?`
 
 	_, err := DB.Exec(query,
@@ -418,6 +475,9 @@ func UpdateProject(id string, cfg *parser.Config) error {
 		cfg.SudoPass,
 		cfg.WebhookSecret,
 		cfg.MongoDBURI,
+		deployMode,
+		cfg.ReleaseAsset,
+		cfg.BinaryPath,
 		id,
 	)
 
@@ -430,12 +490,40 @@ func UpdateProject(id string, cfg *parser.Config) error {
 	return nil
 }
 
+const projectSelectCols = `
+	id, serviceName, serviceUser, repoURL, branch, publicIp, webhook, adminEmail, serviceDir, user,
+	githubToken, githubUsername, COALESCE(sudoPass,''), COALESCE(webhookSecret,''), COALESCE(mongodb_uri,''),
+	COALESCE(is_pinned,0), COALESCE(deploy_status,'idle'),
+	COALESCE(lastCommitHash,''), COALESCE(lastCommitMsg,''),
+	COALESCE(deploy_mode,'source'), COALESCE(release_asset,''), COALESCE(binary_path,''),
+	COALESCE(last_release_tag,''), COALESCE(last_release_hash,'')`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanProject(s rowScanner) (*Project, error) {
+	var p Project
+	var pinned int
+	err := s.Scan(
+		&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User,
+		&p.GithubToken, &p.GithubUsername, &p.SudoPass, &p.WebhookSecret, &p.MongoDBURI,
+		&pinned, &p.DeployStatus, &p.LastCommitHash, &p.LastCommitMsg,
+		&p.DeployMode, &p.ReleaseAsset, &p.BinaryPath, &p.LastReleaseTag, &p.LastReleaseHash,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if p.DeployMode == "" {
+		p.DeployMode = "source"
+	}
+	p.IsPinned = pinned != 0
+	return &p, nil
+}
+
 // GetAllProjects reads every project from the database so the orchestrator can start them.
 func GetAllProjects() ([]Project, error) {
-	rows, err := DB.Query(`SELECT id, serviceName, serviceUser, repoURL, branch, publicIp, webhook, adminEmail, serviceDir, user,
-		githubToken, githubUsername, COALESCE(sudoPass,''), COALESCE(webhookSecret,''), COALESCE(mongodb_uri,''),
-		COALESCE(is_pinned,0), COALESCE(deploy_status,'idle'),
-		COALESCE(lastCommitHash,''), COALESCE(lastCommitMsg,'') FROM users`)
+	rows, err := DB.Query(`SELECT ` + projectSelectCols + ` FROM users`)
 	if err != nil {
 		return nil, err
 	}
@@ -443,65 +531,27 @@ func GetAllProjects() ([]Project, error) {
 
 	var projects []Project
 	for rows.Next() {
-		var p Project
-		var pinned int
-		err := rows.Scan(&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User, &p.GithubToken, &p.GithubUsername, &p.SudoPass, &p.WebhookSecret, &p.MongoDBURI, &pinned, &p.DeployStatus, &p.LastCommitHash, &p.LastCommitMsg)
+		p, err := scanProject(rows)
 		if err != nil {
 			continue
 		}
-		p.IsPinned = pinned != 0
-		projects = append(projects, p)
+		projects = append(projects, *p)
 	}
 	return projects, nil
 }
 
 func GetProjectByID(id string) (*Project, error) {
-	var p Project
-	var pinned int
-	err := DB.QueryRow(`
-		SELECT id, serviceName, serviceUser, repoURL, branch, publicIp, webhook, adminEmail, serviceDir, user, githubToken, githubUsername, 
-		COALESCE(sudoPass,''), COALESCE(webhookSecret,''), COALESCE(mongodb_uri,''),
-		COALESCE(is_pinned,0), COALESCE(deploy_status,'idle') 
-		FROM users WHERE id = ?`, id).Scan(
-		&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User, &p.GithubToken, &p.GithubUsername,
-		&p.SudoPass, &p.WebhookSecret, &p.MongoDBURI,
-		&pinned, &p.DeployStatus,
-	)
-	if err != nil {
-		return nil, err
-	}
-	p.IsPinned = pinned != 0
-	return &p, nil
+	return scanProject(DB.QueryRow(`SELECT `+projectSelectCols+` FROM users WHERE id = ?`, id))
 }
 
 func GetProjectByRepoURL(repoURL string) (*Project, error) {
-	var p Project
-	var pinned int
-	err := DB.QueryRow(`
-		SELECT id, serviceName, serviceUser, repoURL, branch, publicIp, webhook, adminEmail, serviceDir, user, githubToken, githubUsername, 
-		COALESCE(sudoPass,''), COALESCE(webhookSecret,''), COALESCE(mongodb_uri,''),
-		COALESCE(is_pinned,0), COALESCE(deploy_status,'idle') 
-		FROM users WHERE repoURL = ?`, repoURL).Scan(
-		&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User, &p.GithubToken, &p.GithubUsername,
-		&p.SudoPass, &p.WebhookSecret, &p.MongoDBURI,
-		&pinned, &p.DeployStatus,
-	)
-	if err != nil {
-		return nil, err
-	}
-	p.IsPinned = pinned != 0
-	return &p, nil
+	return scanProject(DB.QueryRow(`SELECT `+projectSelectCols+` FROM users WHERE repoURL = ?`, repoURL))
 }
 
 // GetProjectsByRepoURL returns ALL local projects registered under the given repo URL.
 // A single repo can have multiple projects (e.g. different branches or service names).
 func GetProjectsByRepoURL(repoURL string) ([]Project, error) {
-	rows, err := DB.Query(`
-		SELECT id, serviceName, serviceUser, repoURL, branch, publicIp, webhook, adminEmail, serviceDir, user, githubToken, githubUsername,
-		COALESCE(sudoPass,''), COALESCE(webhookSecret,''), COALESCE(mongodb_uri,''),
-		COALESCE(is_pinned,0), COALESCE(deploy_status,'idle'),
-		COALESCE(lastCommitHash,''), COALESCE(lastCommitMsg,'')
-		FROM users WHERE repoURL = ?`, repoURL)
+	rows, err := DB.Query(`SELECT `+projectSelectCols+` FROM users WHERE repoURL = ?`, repoURL)
 	if err != nil {
 		return nil, err
 	}
@@ -509,39 +559,17 @@ func GetProjectsByRepoURL(repoURL string) ([]Project, error) {
 
 	var projects []Project
 	for rows.Next() {
-		var p Project
-		var pinned int
-		err := rows.Scan(
-			&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User, &p.GithubToken, &p.GithubUsername,
-			&p.SudoPass, &p.WebhookSecret, &p.MongoDBURI,
-			&pinned, &p.DeployStatus, &p.LastCommitHash, &p.LastCommitMsg,
-		)
+		p, err := scanProject(rows)
 		if err != nil {
 			continue
 		}
-		p.IsPinned = pinned != 0
-		projects = append(projects, p)
+		projects = append(projects, *p)
 	}
 	return projects, nil
 }
 
 func GetProjectByName(name string) (*Project, error) {
-	var p Project
-	var pinned int
-	err := DB.QueryRow(`
-		SELECT id, serviceName, serviceUser, repoURL, branch, publicIp, webhook, adminEmail, serviceDir, user, githubToken, githubUsername, 
-		COALESCE(sudoPass,''), COALESCE(webhookSecret,''), COALESCE(mongodb_uri,''),
-		COALESCE(is_pinned,0), COALESCE(deploy_status,'idle') 
-		FROM users WHERE serviceName = ?`, name).Scan(
-		&p.ID, &p.ServiceName, &p.ServiceUser, &p.RepoURL, &p.Branch, &p.PublicIp, &p.Webhook, &p.AdminEmail, &p.ServiceDir, &p.User, &p.GithubToken, &p.GithubUsername,
-		&p.SudoPass, &p.WebhookSecret, &p.MongoDBURI,
-		&pinned, &p.DeployStatus,
-	)
-	if err != nil {
-		return nil, err
-	}
-	p.IsPinned = pinned != 0
-	return &p, nil
+	return scanProject(DB.QueryRow(`SELECT `+projectSelectCols+` FROM users WHERE serviceName = ?`, name))
 }
 
 // ToConfig converts a Project row to a runtime Config. Returns error instead of panic (IF-4).
@@ -567,6 +595,11 @@ func (p *Project) ToConfig() (*parser.Config, error) {
 		return nil, fmt.Errorf("project %d is missing required fields: %s", p.ID, strings.Join(missing, ", "))
 	}
 
+	deployMode := p.DeployMode
+	if deployMode == "" {
+		deployMode = "source"
+	}
+
 	cfg := &parser.Config{
 		ServiceName:   p.ServiceName,
 		ServiceUser:   p.ServiceUser,
@@ -582,6 +615,9 @@ func (p *Project) ToConfig() (*parser.Config, error) {
 		SudoPass:      p.SudoPass,
 		WebhookSecret: p.WebhookSecret,
 		MongoDBURI:    p.MongoDBURI,
+		DeployMode:    deployMode,
+		ReleaseAsset:  p.ReleaseAsset,
+		BinaryPath:    p.BinaryPath,
 	}
 
 	// Enrich with gateway-level settings from the settings table.
@@ -696,10 +732,15 @@ func GetDeployStatusByDir(serviceDir string) (string, error) {
 
 // AddCommitToHistory inserts a new commit entry and returns its row ID
 func AddCommitToHistory(projectID int, hash, msg, triggeredBy string) (int64, error) {
+	return AddDeploymentToHistory(projectID, hash, "", "", msg, triggeredBy)
+}
+
+// AddDeploymentToHistory inserts a deployment snapshot (git commit + optional release tag/hash).
+func AddDeploymentToHistory(projectID int, hash, releaseTag, releaseHash, msg, triggeredBy string) (int64, error) {
 	res, err := DB.Exec(
-		`INSERT INTO commit_history (project_id, commit_hash, commit_msg, status, triggered_by, started_at)
-		 VALUES (?, ?, ?, 'intermediate', ?, CURRENT_TIMESTAMP)`,
-		projectID, hash, msg, triggeredBy,
+		`INSERT INTO commit_history (project_id, commit_hash, release_tag, release_hash, commit_msg, status, triggered_by, started_at)
+		 VALUES (?, ?, ?, ?, ?, 'intermediate', ?, CURRENT_TIMESTAMP)`,
+		projectID, hash, releaseTag, releaseHash, msg, triggeredBy,
 	)
 	if err != nil {
 		return 0, err
@@ -709,6 +750,11 @@ func AddCommitToHistory(projectID int, hash, msg, triggeredBy string) (int64, er
 
 // SetCurrentCommit marks the given hash as "current" and all others for this project as "intermediate"
 func SetCurrentCommit(projectID int, hash string) error {
+	return SetCurrentDeployment(projectID, hash, "")
+}
+
+// SetCurrentDeployment marks the latest matching (commit_hash, release_hash) entry as "current".
+func SetCurrentDeployment(projectID int, hash, releaseHash string) error {
 	tx, err := DB.Begin()
 	if err != nil {
 		return err
@@ -721,33 +767,56 @@ func SetCurrentCommit(projectID int, hash string) error {
 		return fmt.Errorf("failed to reset current status: %v", err)
 	}
 
-	// 2. Mark this specific hash as current (using ID subquery for compatibility)
-	query := `
-		UPDATE commit_history SET status = 'current', finished_at = CURRENT_TIMESTAMP 
-		WHERE id = (
-			SELECT id FROM commit_history 
-			WHERE project_id = ? AND commit_hash = ? AND status = 'intermediate' 
-			ORDER BY id DESC LIMIT 1
-		)`
-	res, err := tx.Exec(query, projectID, hash)
+	var res sql.Result
+	if releaseHash != "" {
+		res, err = tx.Exec(`
+			UPDATE commit_history SET status = 'current', finished_at = CURRENT_TIMESTAMP 
+			WHERE id = (
+				SELECT id FROM commit_history 
+				WHERE project_id = ? AND commit_hash = ? AND release_hash = ? AND status = 'intermediate' 
+				ORDER BY id DESC LIMIT 1
+			)`, projectID, hash, releaseHash)
+	} else {
+		res, err = tx.Exec(`
+			UPDATE commit_history SET status = 'current', finished_at = CURRENT_TIMESTAMP 
+			WHERE id = (
+				SELECT id FROM commit_history 
+				WHERE project_id = ? AND commit_hash = ? AND status = 'intermediate' 
+				ORDER BY id DESC LIMIT 1
+			)`, projectID, hash)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to set current status: %v", err)
 	}
 
 	rows, _ := res.RowsAffected()
 	if rows == 0 {
-		// Fallback: If for some reason it's not 'intermediate', just find the latest for this hash
-		tx.Exec(`UPDATE commit_history SET status = 'current', finished_at = CURRENT_TIMESTAMP 
-		         WHERE id = (SELECT id FROM commit_history WHERE project_id = ? AND commit_hash = ? ORDER BY id DESC LIMIT 1)`, 
-				 projectID, hash)
+		if releaseHash != "" {
+			tx.Exec(`UPDATE commit_history SET status = 'current', finished_at = CURRENT_TIMESTAMP 
+			         WHERE id = (SELECT id FROM commit_history WHERE project_id = ? AND commit_hash = ? AND release_hash = ? ORDER BY id DESC LIMIT 1)`,
+				projectID, hash, releaseHash)
+		} else {
+			tx.Exec(`UPDATE commit_history SET status = 'current', finished_at = CURRENT_TIMESTAMP 
+			         WHERE id = (SELECT id FROM commit_history WHERE project_id = ? AND commit_hash = ? ORDER BY id DESC LIMIT 1)`,
+				projectID, hash)
+		}
 	}
 
 	return tx.Commit()
 }
 
-// MarkCommitRolledBack marks a specific commit as rolled_back
+// MarkCommitRolledBack marks a specific commit (and optional releaseHash) as rolled_back.
 func MarkCommitRolledBack(projectID int, hash string) error {
 	_, err := DB.Exec(`UPDATE commit_history SET status = 'rolled_back' WHERE project_id = ? AND commit_hash = ?`, projectID, hash)
+	return err
+}
+
+// MarkDeploymentRolledBack marks a specific commit+release snapshot as rolled_back.
+func MarkDeploymentRolledBack(projectID int, hash, releaseHash string) error {
+	if releaseHash == "" {
+		return MarkCommitRolledBack(projectID, hash)
+	}
+	_, err := DB.Exec(`UPDATE commit_history SET status = 'rolled_back' WHERE project_id = ? AND commit_hash = ? AND release_hash = ?`, projectID, hash, releaseHash)
 	return err
 }
 
@@ -757,7 +826,7 @@ func GetCommitHistory(projectID int, limit int) ([]CommitEntry, error) {
 		limit = 50
 	}
 	rows, err := DB.Query(
-		`SELECT id, project_id, commit_hash, commit_msg, status, triggered_by, 
+		`SELECT id, project_id, commit_hash, COALESCE(release_tag,''), COALESCE(release_hash,''), commit_msg, status, triggered_by, 
 		 COALESCE(started_at, ''), COALESCE(finished_at, '')
 		 FROM commit_history WHERE project_id = ? ORDER BY id DESC LIMIT ?`,
 		projectID, limit,
@@ -771,7 +840,7 @@ func GetCommitHistory(projectID int, limit int) ([]CommitEntry, error) {
 	for rows.Next() {
 		var e CommitEntry
 		var startStr, endStr string
-		if err := rows.Scan(&e.ID, &e.ProjectID, &e.CommitHash, &e.CommitMsg, &e.Status, &e.TriggeredBy, &startStr, &endStr); err != nil {
+		if err := rows.Scan(&e.ID, &e.ProjectID, &e.CommitHash, &e.ReleaseTag, &e.ReleaseHash, &e.CommitMsg, &e.Status, &e.TriggeredBy, &startStr, &endStr); err != nil {
 			continue
 		}
 		// Parse times with best-effort
@@ -784,15 +853,33 @@ func GetCommitHistory(projectID int, limit int) ([]CommitEntry, error) {
 
 // GetPreviousCurrentCommit returns the commit hash of the most recent "current" entry before a given one
 func GetPreviousCurrentCommit(projectID int) (string, error) {
-	var hash string
-	err := DB.QueryRow(
-		`SELECT commit_hash FROM commit_history WHERE project_id = ? AND status = 'current' ORDER BY id DESC LIMIT 1`,
+	hash, _, _, err := GetPreviousCurrentDeployment(projectID)
+	return hash, err
+}
+
+// GetPreviousCurrentDeployment returns the most recent "current" commit+release snapshot.
+func GetPreviousCurrentDeployment(projectID int) (commitHash, releaseTag, releaseHash string, err error) {
+	err = DB.QueryRow(
+		`SELECT commit_hash, COALESCE(release_tag,''), COALESCE(release_hash,'') FROM commit_history WHERE project_id = ? AND status = 'current' ORDER BY id DESC LIMIT 1`,
 		projectID,
-	).Scan(&hash)
-	if err != nil {
-		return "", err
+	).Scan(&commitHash, &releaseTag, &releaseHash)
+	return
+}
+
+// GetReleaseForCommit looks up the recorded release tag & hash for a commit+releaseHash rollback target.
+func GetReleaseForCommit(projectID int, commitHash, releaseHash string) (releaseTag, resolvedReleaseHash string, err error) {
+	if releaseHash != "" {
+		err = DB.QueryRow(
+			`SELECT COALESCE(release_tag,''), COALESCE(release_hash,'') FROM commit_history WHERE project_id = ? AND commit_hash = ? AND release_hash = ? ORDER BY id DESC LIMIT 1`,
+			projectID, commitHash, releaseHash,
+		).Scan(&releaseTag, &resolvedReleaseHash)
+		return
 	}
-	return hash, nil
+	err = DB.QueryRow(
+		`SELECT COALESCE(release_tag,''), COALESCE(release_hash,'') FROM commit_history WHERE project_id = ? AND commit_hash = ? ORDER BY id DESC LIMIT 1`,
+		projectID, commitHash,
+	).Scan(&releaseTag, &resolvedReleaseHash)
+	return
 }
 
 // GetProjectIDByDir returns the project ID for a given serviceDir
@@ -827,5 +914,11 @@ func UpdateCommitHashLocal(serviceDir string, hash string) error {
 // UpdateLastCommitInfo updates both the commit hash and message on the project row
 func UpdateLastCommitInfo(serviceDir, hash, msg string) error {
 	_, err := DB.Exec("UPDATE users SET lastCommitHash = ?, lastCommitMsg = ? WHERE serviceDir = ?", hash, msg, serviceDir)
+	return err
+}
+
+// UpdateLastReleaseInfo updates the active release tag and release hash on the project row.
+func UpdateLastReleaseInfo(serviceDir, releaseTag, releaseHash string) error {
+	_, err := DB.Exec("UPDATE users SET last_release_tag = ?, last_release_hash = ? WHERE serviceDir = ?", releaseTag, releaseHash, serviceDir)
 	return err
 }
